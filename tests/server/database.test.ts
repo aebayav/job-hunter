@@ -55,3 +55,59 @@ describe('AppDatabase & deduplication', () => {
     expect(settings.teknokentPrompt.length).toBeGreaterThan(20);
   });
 });
+
+describe('AppDatabase terminal status guard', () => {
+  let db: AppDatabase;
+  const newOpportunity = (dedupeKey: string) => ({
+    type: 'teknokent_email' as const,
+    dedupeKey,
+    title: 'Firma',
+    company: 'Firma',
+    city: 'Ankara',
+    sourceUrl: 'https://firma.com.tr',
+    applyMode: 'email' as const,
+    rawDescription: 'Yazılım',
+    recipientEmail: 'ik@firma.com.tr',
+    emailType: 'hr' as const,
+  });
+  const evaluation = (status: 'pending_approval' | 'discovered') => ({
+    score: 90,
+    reasoning: 'Uyum yüksek',
+    selectedCvId: null,
+    draftSubject: 'Başvuru',
+    draftBody: 'Merhaba',
+    status,
+  });
+  beforeEach(() => { db = new AppDatabase(':memory:'); });
+  afterEach(() => { db.close(); });
+
+  it.each(['completed', 'rejected'] as const)('updateOpportunityEvaluation cannot reopen a %s target', (terminal) => {
+    const { record } = db.upsertDiscoveredOpportunity(newOpportunity(`email:${terminal}@firma.com.tr`));
+    db.setOpportunityStatus(record.id, terminal);
+
+    const after = db.updateOpportunityEvaluation(record.id, evaluation('pending_approval'));
+    expect(after.status).toBe(terminal);
+    expect(after.score).toBeNull();
+    expect(db.isTargetBlocked(record.dedupeKey)).toBe(true);
+  });
+
+  it.each(['completed', 'rejected'] as const)('setOpportunityStatus cannot reopen a %s target', (terminal) => {
+    const { record } = db.upsertDiscoveredOpportunity(newOpportunity(`email:${terminal}2@firma.com.tr`));
+    db.setOpportunityStatus(record.id, terminal);
+
+    const after = db.setOpportunityStatus(record.id, 'discovered', { errorMessage: 'yeniden' });
+    expect(after.status).toBe(terminal);
+    expect(after.errorMessage).toBeNull();
+    expect(db.isTargetBlocked(record.dedupeKey)).toBe(true);
+  });
+
+  it('still allows non-terminal transitions through both methods', () => {
+    const { record } = db.upsertDiscoveredOpportunity(newOpportunity('email:flow@firma.com.tr'));
+
+    expect(db.updateOpportunityEvaluation(record.id, evaluation('pending_approval')).status).toBe('pending_approval');
+    expect(db.setOpportunityStatus(record.id, 'approved_executing').status).toBe('approved_executing');
+    expect(db.setOpportunityStatus(record.id, 'failed', { errorMessage: 'SMTP hatası' }).status).toBe('failed');
+    expect(db.setOpportunityStatus(record.id, 'pending_approval').status).toBe('pending_approval');
+    expect(db.isTargetBlocked(record.dedupeKey)).toBe(false);
+  });
+});

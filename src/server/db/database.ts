@@ -257,7 +257,7 @@ export class AppDatabase {
       .prepare(
         `UPDATE opportunities
          SET score = ?, reasoning = ?, selected_cv_id = ?, draft_subject = ?, draft_body = ?, status = ?, updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND status NOT IN ('completed', 'rejected')`,
       )
       .run(
         evaluation.score,
@@ -301,7 +301,7 @@ export class AppDatabase {
              screening_questions = COALESCE(?, screening_questions),
              error_message = COALESCE(?, error_message),
              updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND status NOT IN ('completed', 'rejected')`,
       )
       .run(
         status,
