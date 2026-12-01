@@ -49,8 +49,8 @@ export function detectAuthOrCaptchaWall(
   const isKariyer = host === 'kariyer.net' || host.endsWith('.kariyer.net');
 
   if (
-    (isLinkedIn && /\/(?:login|checkpoint|authwall|uas\/login|challenge)(?:\/|$)/i.test(path)) ||
-    (isKariyer && /\/(?:login|giris|uye-giris|account\/login)(?:\/|$)/i.test(path))
+    (isLinkedIn && /\/(?:login|checkpoint|authwall|uas\/login|challenge)(?:[\/.]|$)/i.test(path)) ||
+    (isKariyer && /\/(?:login|giris|uye-giris|account\/login)(?:[\/.]|$)/i.test(path))
   ) {
     return { blocked: true, reason: 'Login or security checkpoint detected' };
   }

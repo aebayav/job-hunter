@@ -17,6 +17,32 @@ describe('BrowserManager & auth/CAPTCHA wall detection', () => {
     }).blocked).toBe(false);
   });
 
+  it('detects Kariyer.net .aspx login paths and does not over-block lookalike paths', () => {
+    expect(detectAuthOrCaptchaWall({
+      url: 'https://www.kariyer.net/giris.aspx',
+      title: 'Üye Girişi - Kariyer.net',
+      bodyText: 'E-posta adresiniz Şifreniz',
+    }).blocked).toBe(true);
+
+    expect(detectAuthOrCaptchaWall({
+      url: 'https://www.kariyer.net/uye-giris.aspx?ReturnUrl=/is-ilanlari',
+      title: 'Giriş',
+      bodyText: '',
+    }).blocked).toBe(true);
+
+    expect(detectAuthOrCaptchaWall({
+      url: 'https://www.linkedin.com/uas/login.aspx?session_redirect=%2Fjobs',
+      title: 'LinkedIn',
+      bodyText: '',
+    }).blocked).toBe(true);
+
+    expect(detectAuthOrCaptchaWall({
+      url: 'https://www.kariyer.net/is-ilanlari/girisimci-yetistirme-programi',
+      title: 'Girişimci Programı',
+      bodyText: 'Hemen Başvur',
+    }).blocked).toBe(false);
+  });
+
   it('relaunches persistent context automatically if the user closed the browser window', async () => {
     let closed = false;
     const makeCtx = () => ({
