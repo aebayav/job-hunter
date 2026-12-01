@@ -20,6 +20,8 @@ interface TopStatusBarProps {
 export function TopStatusBar({ status, onResumeLogin, onOpenBrowser }: TopStatusBarProps) {
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
 
   const state: BrowserState = status?.browserState ?? 'closed';
   const pill = PILL_BY_STATE[state];
@@ -40,6 +42,20 @@ export function TopStatusBar({ status, onResumeLogin, onOpenBrowser }: TopStatus
     );
   };
 
+  // Same busy/error treatment as handleOpen so a failed resume is visible
+  // instead of vanishing into a rejected promise.
+  const handleResumeLogin = (): void => {
+    setResuming(true);
+    setResumeError(null);
+    Promise.resolve(onResumeLogin()).then(
+      () => setResuming(false),
+      (error: unknown) => {
+        setResuming(false);
+        setResumeError(error instanceof Error ? error.message : String(error));
+      },
+    );
+  };
+
   return (
     <header className="topbar">
       <span className="topbar-brand">Job Hunter</span>
@@ -48,10 +64,11 @@ export function TopStatusBar({ status, onResumeLogin, onOpenBrowser }: TopStatus
         {pill.label}
       </span>
       {pill.resume && (
-        <button type="button" className="btn btn-primary btn-compact" onClick={() => void onResumeLogin()}>
-          Giriş Yaptım, Devam Et
+        <button type="button" className="btn btn-primary btn-compact" onClick={handleResumeLogin} disabled={resuming}>
+          {resuming ? 'Devam Ediliyor…' : 'Giriş Yaptım, Devam Et'}
         </button>
       )}
+      {resumeError && <span className="topbar-error" role="alert">{resumeError}</span>}
       {status?.activeScan && <span className="topbar-scan">Aktif tarama: {status.activeScan}</span>}
       <span className={`topbar-rpm${rateLimited ? ' is-limited' : ''}`}>
         Gemini Kota: {rpmUsed} / {rpmLimit} RPM

@@ -1,6 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { extractAndClassifyEmails, passesLocalPreFilter } from '../../src/server/browser/adapters/teknokentScraper.js';
 import { decideEasyApplyStepAction } from '../../src/server/browser/adapters/linkedinAdapter.js';
+import { seedTechnoparksIfEmpty, SEEDED_TECHNOPARKS } from '../../src/server/browser/adapters/teknokentDirectory.js';
+import { AppDatabase } from '../../src/server/db/database.js';
 
 describe('Email classification & adapter custom-question pause rules', () => {
   it('filters out image/sentry false positives, strips mailto params, and prioritizes HR emails over general emails', () => {
@@ -35,5 +40,35 @@ describe('Email classification & adapter custom-question pause rules', () => {
     expect(passesLocalPreFilter('Gömülü Sistemler ve Savunma Yazılımları A.Ş.', ['yazılım', 'backend'])).toBe(true);
     expect(passesLocalPreFilter('Organik Tarım ve Gübre Teknolojileri', ['yazılım', 'backend'])).toBe(false);
     expect(passesLocalPreFilter('Herhangi Bir Firma', [])).toBe(true);
+  });
+});
+
+describe('Technopark seeding & the custom badge', () => {
+  let db: AppDatabase;
+
+  beforeEach(() => {
+    db = new AppDatabase(':memory:');
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('seeds built-in technoparks as non-custom while user-added rows stay custom', () => {
+    seedTechnoparksIfEmpty(db);
+
+    const seeded = db.listTechnoparks();
+    expect(seeded).toHaveLength(SEEDED_TECHNOPARKS.length);
+    for (const technopark of seeded) {
+      expect(technopark.isCustom).toBe(false); // no "özel" badge for the 15 built-ins
+    }
+
+    const added = db.addCustomTechnopark({ city: 'Ankara', name: 'Benim Parkım', directoryUrl: 'https://x.example/rehber' });
+    expect(added.isCustom).toBe(true);
+
+    // A later boot must not overwrite either kind (seeding only fills an empty table).
+    seedTechnoparksIfEmpty(db);
+    expect(db.listTechnoparks()).toHaveLength(SEEDED_TECHNOPARKS.length + 1);
+    expect(db.listTechnoparks().find((t) => t.name === 'Benim Parkım')!.isCustom).toBe(true);
   });
 });

@@ -350,10 +350,14 @@ export class AppDatabase {
     return rows.map(toTechnopark);
   }
 
-  addCustomTechnopark(input: { city: string; name: string; directoryUrl: string | null }): TechnoparkSeed {
+  addCustomTechnopark(input: { city: string; name: string; directoryUrl: string | null; isCustom?: boolean }): TechnoparkSeed {
+    // Defaults to custom: the HTTP endpoint adds user-defined parks. The
+    // built-in seed passes isCustom: false so the 15 shipped technoparks do
+    // not show the "özel" badge in the UI.
+    const isCustom = input.isCustom ?? true;
     const result = this.db
-      .prepare('INSERT INTO technoparks (city, name, directory_url, is_custom) VALUES (?, ?, ?, 1)')
-      .run(input.city, input.name, input.directoryUrl);
+      .prepare('INSERT INTO technoparks (city, name, directory_url, is_custom) VALUES (?, ?, ?, ?)')
+      .run(input.city, input.name, input.directoryUrl, isCustom ? 1 : 0);
     const row = this.db.prepare('SELECT * FROM technoparks WHERE id = ?').get(Number(result.lastInsertRowid)) as unknown as TechnoparkRow;
     return toTechnopark(row);
   }

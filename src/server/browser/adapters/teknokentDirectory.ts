@@ -131,6 +131,9 @@ export function seedTechnoparksIfEmpty(db: AppDatabase): void {
       city: technopark.city,
       name: technopark.name,
       directoryUrl: technopark.directoryUrl,
+      // Built-ins must not carry the "özel" (custom) badge; only
+      // user-added directory URLs are custom.
+      isCustom: false,
     });
   }
 }
