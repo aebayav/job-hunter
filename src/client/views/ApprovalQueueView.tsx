@@ -20,7 +20,7 @@ const FILTER_LABELS: Record<QueueFilter, string> = {
 };
 
 const FILTER_STATUSES: Record<QueueFilter, OpportunityStatus[]> = {
-  approval: ['discovered', 'pending_approval', 'waiting_form_review', 'failed'],
+  approval: ['discovered', 'pending_approval', 'approved_executing', 'waiting_form_review', 'failed'],
   formReview: ['waiting_form_review'],
   lowMatch: ['below_threshold'],
   history: ['completed', 'rejected'],
@@ -95,6 +95,13 @@ function badgesFor(item: Opportunity): ReactNode[] {
       );
     }
   }
+  if (item.status === 'approved_executing') {
+    badges.push(
+      <span key="executing" className="badge badge-muted">
+        İşlem Sürüyor
+      </span>,
+    );
+  }
   if (item.status === 'failed') {
     badges.push(
       <span key="failed" className="badge badge-danger">
@@ -153,14 +160,24 @@ export function ApprovalQueueView({
 
   const busy = current !== null && pending !== null && pending.id === current.id;
   const pendingKind = busy ? pending?.kind : undefined;
+  const executing = current?.status === 'approved_executing';
 
   const editDraft = (id: number, patch: Partial<OpportunityDraft>): void => {
     setEdits((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
   };
 
+  // Draft saves are best-effort autosaves; a rejection surfaces in the
+  // detail pane instead of disappearing (finding: silent failure).
+  const persistDraft = (payload: OpportunityDraft): void => {
+    if (!current) return;
+    Promise.resolve(onSaveDraft(current.id, payload)).catch((error: unknown) => {
+      setActionError(errorText(error));
+    });
+  };
+
   const saveDraft = (): void => {
     if (!current || !draft) return;
-    Promise.resolve(onSaveDraft(current.id, draft)).catch(() => undefined);
+    persistDraft(draft);
   };
 
   // j / k and arrow keys move through the list; never while typing in a field.
@@ -329,11 +346,15 @@ export function ApprovalQueueView({
 
               {current.status === 'discovered' && (
                 <section className="detail-section">
-                  <p className="detail-note">Bu kayıt değerlendirme kuyruğunda; puan ve taslak hazırlanınca onaya düşecek</p>
+                  <p className="detail-note">
+                    {current.errorMessage
+                      ? 'Bu kaydın değerlendirmesi bir hatayla durakladı; ayrıntı aşağıda'
+                      : 'Bu kayıt değerlendirme kuyruğunda; puan ve taslak hazırlanınca onaya düşecek'}
+                  </p>
                 </section>
               )}
 
-              {current.status === 'failed' && current.errorMessage && (
+              {(current.status === 'failed' || current.status === 'discovered') && current.errorMessage && (
                 <section className="detail-section">
                   <h3 className="detail-label">Son hata</h3>
                   <p className="detail-error-text">{current.errorMessage}</p>
@@ -387,13 +408,9 @@ export function ApprovalQueueView({
                       value={draft.selectedCvId ?? ''}
                       onChange={(event) => {
                         const value = event.target.value;
-                        editDraft(current.id, { selectedCvId: value === '' ? null : Number(value) });
-                        Promise.resolve(
-                          onSaveDraft(current.id, {
-                            ...draft,
-                            selectedCvId: value === '' ? null : Number(value),
-                          }),
-                        ).catch(() => undefined);
+                        const selectedCvId = value === '' ? null : Number(value);
+                        editDraft(current.id, { selectedCvId });
+                        persistDraft({ ...draft, selectedCvId });
                       }}
                     >
                       <option value="">CV seçin</option>
@@ -429,9 +446,20 @@ export function ApprovalQueueView({
                 </section>
               )}
 
+              {current.status === 'approved_executing' && (
+                <section className="detail-section">
+                  <p className="detail-note">Onay işlemi şu anda yürütülüyor; e-posta gönderiliyor veya başvuru formu dolduruluyor</p>
+                </section>
+              )}
+
               {current.status !== 'discovered' && current.status !== 'completed' && current.status !== 'rejected' && (
                 <footer className="detail-actions">
-                  <button type="button" className="btn btn-quiet-danger" onClick={handleReject} disabled={busy}>
+                  <button
+                    type="button"
+                    className="btn btn-quiet-danger"
+                    onClick={handleReject}
+                    disabled={busy || executing}
+                  >
                     {pendingKind === 'reject' ? 'Reddediliyor…' : 'Reddet'}
                   </button>
                   {actionError && (
@@ -446,8 +474,8 @@ export function ApprovalQueueView({
                   ) : (
                     current.status !== 'below_threshold' &&
                     draft && (
-                      <button type="button" className="btn btn-primary" onClick={handleApprove} disabled={busy}>
-                        {primaryLabel()}
+                      <button type="button" className="btn btn-primary" onClick={handleApprove} disabled={busy || executing}>
+                        {executing ? 'Onay İşlemi Sürüyor…' : primaryLabel()}
                       </button>
                     )
                   )}

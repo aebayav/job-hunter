@@ -195,12 +195,13 @@ export class KariyerNetAdapter {
 
         const applyButton = await findButtonByText(page, KARIYER_IN_SITE_APPLY_PATTERNS);
         if (!applyButton) {
+          // In-site listing without an apply button: throwing keeps the tab
+          // open in front and routes the opportunity to retryable 'failed'
+          // with this message — never a terminal 'completed' for a listing
+          // that was never submitted.
           keepOpen = true;
           await page.bringToFront();
-          return {
-            outcome: 'opened_external',
-            message: 'Başvuru butonu bulunamadı; ilan manuel başvurunuz için sekmede açık.',
-          };
+          throw new Error('Başvuru butonu bulunamadı; ilan sekmede açık, manuel başvurabilirsiniz.');
         }
         await applyButton.click({ timeout: 5000 });
         await page.waitForTimeout(APPLY_SETTLE_TIMEOUT_MS).catch(() => undefined);

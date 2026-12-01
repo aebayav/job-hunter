@@ -3,6 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import { AppDatabase } from './db/database.js';
 import { createApp } from './app.js';
+import { serveClientIfBuilt } from './clientStatic.js';
 import { seedTechnoparksIfEmpty } from './browser/adapters/teknokentDirectory.js';
 
 const DEFAULT_PORT = 3001;
@@ -22,19 +23,11 @@ seedTechnoparksIfEmpty(db);
 
 const app = createApp({ db, storageDir: cvStorageDir, profileDir: browserProfileDir });
 
-// In production the built SPA is served from dist/client; API routes always
-// take precedence because they are registered inside createApp first.
-const clientDir = path.join(process.cwd(), 'dist', 'client');
-if (process.env.NODE_ENV === 'production' && fs.existsSync(path.join(clientDir, 'index.html'))) {
-  app.use(express.static(clientDir));
-  app.use((req, res, next) => {
-    if (req.method !== 'GET' || req.path.startsWith('/api/')) {
-      next();
-      return;
-    }
-    res.sendFile(path.join(clientDir, 'index.html'));
-  });
-}
+// Serve the built SPA whenever dist/client exists (no NODE_ENV needed on
+// Windows PowerShell); API routes registered inside createApp always take
+// precedence, and dev mode is unaffected because Vite serves the client
+// itself and dist/client only exists after a build.
+serveClientIfBuilt(app, path.join(process.cwd(), 'dist', 'client'));
 
 app.listen(port, () => {
   console.log(`Job Hunter API: http://localhost:${port} (veri: ${dataDir})`);

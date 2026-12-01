@@ -82,6 +82,9 @@ export interface ScanOrchestratorDeps {
 const QUOTA_WARNING_MESSAGE =
   'Gemini günlük kota tükendi. Değerlendirilemeyen keşifler bekletiliyor; ayarları kontrol edip "Değerlendirilmeyenleri yeniden kuyruğa al" ile sürdürebilirsiniz.';
 
+const EVALUATION_PREREQUISITES_WARNING =
+  'Değerlendirme yapılamadı: Lütfen önce en az bir CV yükleyin ve Gemini API anahtarınızı Ayarlar ekranından kaydedin.';
+
 /** HR addresses first, generic addresses as fallback. */
 export function pickBestRecipient(
   emails: { email: string; emailType: 'hr' | 'general' }[],
@@ -99,6 +102,7 @@ export function pickBestRecipient(
  */
 export class ScanOrchestrator {
   private readonly evaluationInFlight = new Set<number>();
+  private readonly approvalInFlight = new Set<number>();
   private readonly processedByRun = new Map<number, number>();
 
   constructor(private readonly deps: ScanOrchestratorDeps) {}
@@ -149,12 +153,17 @@ export class ScanOrchestrator {
 
   /**
    * The only path that sends an email (teknokent) or drives a job
-   * application (LinkedIn / Kariyer.net). Execution failures transition the
-   * opportunity to `'failed'` with `errorMessage` and are reported through
-   * the returned record, not thrown.
+   * application (LinkedIn / Kariyer.net). The row is claimed as
+   * `'approved_executing'` before any await and guarded by an in-flight set,
+   * so two concurrent approvals can never double-send or double-apply.
+   * Execution failures transition the opportunity to `'failed'` with
+   * `errorMessage` and are reported through the returned record, not thrown.
    */
   async approveOpportunity(id: number): Promise<Opportunity> {
     const { db } = this.deps;
+    if (this.approvalInFlight.has(id)) {
+      throw new OpportunityStateError('Bu fırsat için onay işlemi zaten sürüyor; lütfen tamamlanmasını bekleyin.');
+    }
     const opportunity = db.getOpportunityById(id);
     if (!opportunity) throw new OpportunityNotFoundError(id);
     if (opportunity.status !== 'pending_approval' && opportunity.status !== 'failed') {
@@ -163,31 +172,41 @@ export class ScanOrchestrator {
       );
     }
 
-    const settings = db.getSettings();
-    const profile = db.getProfile();
-    const cv = this.resolveCv(opportunity);
-
+    this.approvalInFlight.add(id);
     try {
-      if (opportunity.type === 'teknokent_email') {
-        await this.deps.mailer.sendOpportunityEmail({ opportunity, cv, settings });
-        db.setOpportunityStatus(id, 'completed', { errorMessage: '' });
-      } else {
-        const result = await this.adapterFor(opportunity.type).applyToJob({ opportunity, cv, profile, settings });
-        if (result.outcome === 'paused_for_review') {
-          db.setOpportunityStatus(id, 'waiting_form_review', {
-            screeningQuestions: result.questions ?? [],
-            errorMessage: '',
-          });
-        } else {
+      const settings = db.getSettings();
+      const profile = db.getProfile();
+      const cv = this.resolveCv(opportunity);
+
+      // Claim the row before the first await: requests arriving while the
+      // mailer/adapter runs now fail the status check above with a 409
+      // instead of slipping through as a second, duplicate execution.
+      db.setOpportunityStatus(id, 'approved_executing', { errorMessage: '' });
+
+      try {
+        if (opportunity.type === 'teknokent_email') {
+          await this.deps.mailer.sendOpportunityEmail({ opportunity, cv, settings });
           db.setOpportunityStatus(id, 'completed', { errorMessage: '' });
+        } else {
+          const result = await this.adapterFor(opportunity.type).applyToJob({ opportunity, cv, profile, settings });
+          if (result.outcome === 'paused_for_review') {
+            db.setOpportunityStatus(id, 'waiting_form_review', {
+              screeningQuestions: result.questions ?? [],
+              errorMessage: '',
+            });
+          } else {
+            db.setOpportunityStatus(id, 'completed', { errorMessage: '' });
+          }
         }
+      } catch (error) {
+        db.setOpportunityStatus(id, 'failed', { errorMessage: errorMessage(error) });
+      } finally {
+        this.publishCounts();
       }
-    } catch (error) {
-      db.setOpportunityStatus(id, 'failed', { errorMessage: errorMessage(error) });
+      return db.getOpportunityById(id)!;
     } finally {
-      this.publishCounts();
+      this.approvalInFlight.delete(id);
     }
-    return db.getOpportunityById(id)!;
   }
 
   /** Final submit for an application paused on employer screening questions. */
@@ -407,10 +426,16 @@ export class ScanOrchestrator {
     if (!current || current.status !== 'discovered') return;
 
     const cvs = db.listCvs();
-    if (cvs.length === 0) return;
+    const settings = db.getSettings();
+    if (cvs.length === 0 || settings.geminiApiKey.trim().length === 0) {
+      // Without a CV and a saved key nothing can be evaluated; the item stays
+      // 'discovered' (retryable) and the user is told exactly what is missing
+      // instead of the queue silently freezing on "Değerlendiriliyor".
+      sseHub.publishStatus({ quotaWarning: EVALUATION_PREREQUISITES_WARNING });
+      return;
+    }
 
     try {
-      const settings = db.getSettings();
       const profile = db.getProfile();
       const result = await geminiService.evaluateOpportunity({ opportunity: current, cvs, profile, settings });
       db.updateOpportunityEvaluation(current.id, {
@@ -430,7 +455,12 @@ export class ScanOrchestrator {
         sseHub.publishStatus({ quotaWarning: QUOTA_WARNING_MESSAGE });
         return;
       }
-      throw error;
+      const message = errorMessage(error);
+      const summary = `Gemini değerlendirme hatası: ${message}`;
+      sseHub.publishStatus({ quotaWarning: summary });
+      // Keep the item 'discovered' (retryable) but persist why it stalled so
+      // the approval UI can show the reason instead of a silent freeze.
+      db.setOpportunityStatus(opportunityId, 'discovered', { errorMessage: summary });
     } finally {
       this.publishCounts();
     }

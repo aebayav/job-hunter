@@ -173,6 +173,7 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
 
   it('keeps the opportunity discovered and warns over SSE on QuotaExhaustedError', async () => {
     insertDefaultCv(db, tmpDir); // a CV is required for evaluation to reach Gemini
+    db.saveSettings({ geminiApiKey: 'test-key' }); // ...and so is a saved key (empty key now short-circuits)
     const job = upsertJob(db, 'https://www.linkedin.com/jobs/view/55');
     const hub = new SseHub();
     const evaluateSpy = vi.fn().mockRejectedValue(new QuotaExhaustedError(new Error('429 RESOURCE_EXHAUSTED')));
@@ -282,6 +283,7 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
 
   it('skips blocked targets (completed or rejected) on re-scan and never re-sends them', async () => {
     const cv = insertDefaultCv(db, tmpDir);
+    db.saveSettings({ geminiApiKey: 'test-key' }); // evaluation requires a saved key
     const hub = new SseHub();
 
     const blockedJob = upsertJob(db, 'https://www.linkedin.com/jobs/view/77');
@@ -390,5 +392,235 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
     expect(good.status).toBe(200);
     expect(good.body.selectedCvId).toBe(cv.id);
     expect(good.body.draftSubject).toBe('Güncellenmiş konu');
+  });
+
+  it('keeps items discovered with a clear warning when no CV is uploaded or the Gemini key is missing', async () => {
+    const job = upsertJob(db, 'https://www.linkedin.com/jobs/view/11');
+    const hub = new SseHub();
+    const evaluateSpy = vi.fn();
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      sseHub: hub,
+      geminiService: { evaluateOpportunity: evaluateSpy, answerScreeningQuestions: vi.fn() },
+      mailer: unusedMailer(),
+      linkedinAdapter: unusedAdapter(),
+      kariyernetAdapter: unusedAdapter(),
+    } as any);
+
+    // Phase 1: no CV and no key → nothing reaches Gemini, warning published.
+    const first = await request(app).post('/api/opportunities/retry-unevaluated').send({});
+    expect(first.status).toBe(200);
+    await waitFor(() => hub.getSnapshot().quotaWarning !== null);
+    expect(hub.getSnapshot().quotaWarning).toContain('CV');
+    expect(hub.getSnapshot().quotaWarning).toContain('Gemini API anahtarınızı');
+    expect(evaluateSpy).not.toHaveBeenCalled();
+    expect(db.getOpportunityById(job.id)!.status).toBe('discovered');
+
+    // Phase 2: CV added but the key is still empty → still blocked.
+    const cv = insertDefaultCv(db, tmpDir);
+    await request(app).post('/api/opportunities/retry-unevaluated').send({});
+    await waitFor(() => hub.getSnapshot().quotaWarning !== null);
+    expect(hub.getSnapshot().quotaWarning).toContain('Gemini API anahtarınızı');
+    expect(evaluateSpy).not.toHaveBeenCalled();
+    expect(db.getOpportunityById(job.id)!.status).toBe('discovered');
+
+    // Phase 3: key saved → the retry clears the warning and the evaluation now completes.
+    db.saveSettings({ geminiApiKey: 'test-key' });
+    evaluateSpy.mockResolvedValue({
+      score: 75,
+      reasoning: 'Uyumlu',
+      selectedCvId: cv.id,
+      draftSubject: 'Konu',
+      draftBody: 'Ön yazı',
+    });
+    await request(app).post('/api/opportunities/retry-unevaluated').send({});
+    await waitFor(() => db.getOpportunityById(job.id)!.status === 'pending_approval');
+    expect(evaluateSpy).toHaveBeenCalledTimes(1);
+    expect(hub.getSnapshot().quotaWarning).toBeNull();
+  });
+
+  it('keeps the item discovered with errorMessage and a warning on generic evaluation failures', async () => {
+    insertDefaultCv(db, tmpDir);
+    db.saveSettings({ geminiApiKey: 'expired-key' });
+    const job = upsertJob(db, 'https://www.linkedin.com/jobs/view/33');
+    const hub = new SseHub();
+    const evaluateSpy = vi.fn().mockRejectedValue(new Error('API anahtarı geçersiz (400)'));
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      sseHub: hub,
+      geminiService: { evaluateOpportunity: evaluateSpy, answerScreeningQuestions: vi.fn() },
+      mailer: unusedMailer(),
+      linkedinAdapter: unusedAdapter(),
+      kariyernetAdapter: unusedAdapter(),
+    } as any);
+
+    await request(app).post('/api/opportunities/retry-unevaluated').send({});
+    await waitFor(() => hub.getSnapshot().quotaWarning !== null);
+    expect(hub.getSnapshot().quotaWarning).toContain('Gemini değerlendirme hatası');
+    expect(hub.getSnapshot().quotaWarning).toContain('API anahtarı geçersiz');
+    const record = db.getOpportunityById(job.id)!;
+    expect(record.status).toBe('discovered'); // retryable, never lost
+    expect(record.errorMessage).toContain('Gemini değerlendirme hatası');
+    expect(record.errorMessage).toContain('API anahtarı geçersiz');
+    expect(record.score).toBeNull();
+  });
+
+  it('marks a failed easy_apply approval as retryable failed, while genuinely external listings still complete', async () => {
+    const cv = insertDefaultCv(db, tmpDir);
+    const easyApplyJob = upsertJob(db, 'https://www.linkedin.com/jobs/view/21');
+    const externalJob = db.upsertDiscoveredOpportunity({
+      type: 'job_linkedin',
+      dedupeKey: 'job:https://www.linkedin.com/jobs/view/22',
+      title: 'External Listing',
+      company: 'Acme',
+      city: 'İstanbul',
+      sourceUrl: 'https://www.linkedin.com/jobs/view/22',
+      applyMode: 'external',
+      rawDescription: 'Node.js',
+      recipientEmail: null,
+      emailType: null,
+    }).record;
+    for (const job of [easyApplyJob, externalJob]) {
+      db.updateOpportunityEvaluation(job.id, {
+        score: 80,
+        reasoning: 'Uyumlu',
+        selectedCvId: cv.id,
+        draftSubject: '',
+        draftBody: 'Ön yazı',
+        status: 'pending_approval',
+      });
+    }
+
+    const applyJobSpy = vi.fn(async (params: any) => {
+      if (params.opportunity.applyMode === 'external') {
+        return { outcome: 'opened_external', message: 'Başvuru, harici site için sekmede açıldı.' };
+      }
+      throw new Error('Kolay Başvuru penceresi açılamadı; ilan sekmede açık, manuel tamamlayabilirsiniz.');
+    });
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      mailer: unusedMailer(),
+      linkedinAdapter: { searchJobs: vi.fn(), applyToJob: applyJobSpy, confirmPendingSubmit: vi.fn() },
+      kariyernetAdapter: unusedAdapter(),
+    } as any);
+
+    const easyRes = await request(app).post(`/api/opportunities/${easyApplyJob.id}/approve`).send({});
+    expect(easyRes.status).toBe(200);
+    expect(easyRes.body.status).toBe('failed'); // never 'completed' for an unsubmitted application
+    expect(easyRes.body.errorMessage).toContain('Kolay Başvuru penceresi açılamadı');
+    expect(db.getOpportunityById(easyApplyJob.id)!.status).toBe('failed');
+
+    const extRes = await request(app).post(`/api/opportunities/${externalJob.id}/approve`).send({});
+    expect(extRes.status).toBe(200);
+    expect(extRes.body.status).toBe('completed'); // external listings opened in a tab stay completed
+    expect(db.getOpportunityById(externalJob.id)!.status).toBe('completed');
+
+    // The failed easy_apply approval stays retryable instead of being blocked.
+    const retryRes = await request(app).post(`/api/opportunities/${easyApplyJob.id}/approve`).send({});
+    expect(retryRes.status).toBe(200);
+    expect(retryRes.body.status).toBe('failed');
+    const easyApplyCalls = applyJobSpy.mock.calls.filter(
+      ([params]: [{ opportunity: Opportunity }]) => params.opportunity.id === easyApplyJob.id,
+    );
+    expect(easyApplyCalls).toHaveLength(2); // initial approve + retry
+    expect(applyJobSpy.mock.calls.filter(([params]: [{ opportunity: Opportunity }]) => params.opportunity.id === externalJob.id)).toHaveLength(1);
+  });
+
+  it('rejects a concurrent duplicate approve with 409 and sends the email exactly once', async () => {
+    const cv = insertDefaultCv(db, tmpDir);
+    const company = upsertCompanyEmail(db, 'ik@race.test');
+    db.updateOpportunityEvaluation(company.id, {
+      score: 90,
+      reasoning: 'Uyumlu',
+      selectedCvId: cv.id,
+      draftSubject: 'Başvuru',
+      draftBody: 'Ön yazı',
+      status: 'pending_approval',
+    });
+
+    let releaseEmail: (() => void) | undefined;
+    const sendEmailSpy = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ messageId: string }>((resolve) => {
+          releaseEmail = () => resolve({ messageId: '<slow>' });
+        }),
+    );
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      mailer: { sendOpportunityEmail: sendEmailSpy, verifyConnection: vi.fn() },
+      linkedinAdapter: unusedAdapter(),
+      kariyernetAdapter: unusedAdapter(),
+    } as any);
+
+    // supertest only dispatches once the returned thenable is consumed, so
+    // both requests are fired via .then immediately and truly overlap.
+    const responses: { status: number; body: Record<string, unknown> }[] = [];
+    const firstPromise = request(app)
+      .post(`/api/opportunities/${company.id}/approve`)
+      .send({})
+      .then((res) => {
+        responses.push(res);
+      });
+    const secondPromise = request(app)
+      .post(`/api/opportunities/${company.id}/approve`)
+      .send({})
+      .then((res) => {
+        responses.push(res);
+      });
+
+    // Exactly one request wins the in-flight slot and parks inside the
+    // (unreleased) mailer; the loser settles immediately with a conflict.
+    await waitFor(() => responses.length === 1);
+    expect(responses[0].status).toBe(409);
+    expect(responses[0].body.error).toContain('sürüyor');
+    expect(db.getOpportunityById(company.id)!.status).toBe('approved_executing');
+    expect(sendEmailSpy).toHaveBeenCalledTimes(1);
+
+    releaseEmail!();
+    await Promise.all([firstPromise, secondPromise]);
+    expect(responses.map((res) => res.status).sort()).toEqual([200, 409]);
+    const completed = responses.find((res) => res.status === 200)!;
+    expect(completed.body.status).toBe('completed');
+    // The duplicate was refused before reaching the mailer.
+    expect(sendEmailSpy).toHaveBeenCalledTimes(1);
+    expect(db.getOpportunityById(company.id)!.status).toBe('completed');
+  });
+
+  it('transitions a single approval through approved_executing to completed', async () => {
+    const cv = insertDefaultCv(db, tmpDir);
+    const company = upsertCompanyEmail(db, 'ik@flow.test');
+    db.updateOpportunityEvaluation(company.id, {
+      score: 90,
+      reasoning: 'Uyumlu',
+      selectedCvId: cv.id,
+      draftSubject: 'Başvuru',
+      draftBody: 'Ön yazı',
+      status: 'pending_approval',
+    });
+
+    const sendEmailSpy = vi.fn().mockResolvedValue({ messageId: '<1>' });
+    const statusSpy = vi.spyOn(db, 'setOpportunityStatus');
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      mailer: { sendOpportunityEmail: sendEmailSpy, verifyConnection: vi.fn() },
+      linkedinAdapter: unusedAdapter(),
+      kariyernetAdapter: unusedAdapter(),
+    } as any);
+
+    const res = await request(app).post(`/api/opportunities/${company.id}/approve`).send({});
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('completed');
+    const transitions = statusSpy
+      .mock.calls.filter(([id]) => id === company.id)
+      .map(([, status]) => status);
+    expect(transitions).toContain('approved_executing');
+    expect(transitions[transitions.length - 1]).toBe('completed');
+    expect(sendEmailSpy).toHaveBeenCalledTimes(1);
+    statusSpy.mockRestore();
   });
 });

@@ -176,12 +176,13 @@ export class LinkedInAdapter {
 
         const easyApplyButton = await findButtonByText(page, LINKEDIN_EASY_APPLY_PATTERNS);
         if (!easyApplyButton) {
+          // In-site listing whose apply button never appeared: throwing (with
+          // the tab kept open in front) routes the opportunity to 'failed'
+          // with this message, staying retryable — never a terminal
+          // 'completed' for an application that was never submitted.
           keepOpen = true;
           await page.bringToFront();
-          return {
-            outcome: 'opened_external',
-            message: 'Kolay Başvuru butonu bulunamadı; ilan manuel başvurunuz için sekmede açık.',
-          };
+          throw new Error('Kolay Başvuru butonu bulunamadı; ilan sekmede açık, manuel başvurabilirsiniz.');
         }
         await easyApplyButton.click({ timeout: 5000 });
 
@@ -192,10 +193,7 @@ export class LinkedInAdapter {
         if (!modalVisible) {
           keepOpen = true;
           await page.bringToFront();
-          return {
-            outcome: 'opened_external',
-            message: 'Başvuru penceresi açılamadı; ilan manuel başvurunuz için sekmede açık.',
-          };
+          throw new Error('Kolay Başvuru penceresi açılamadı; ilan sekmede açık, manuel tamamlayabilirsiniz.');
         }
 
         const result = await runInSiteApplyFlow({
