@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { RateLimitQueue } from '../../src/server/ai/rateLimitQueue.js';
+import { QuotaExhaustedError, RateLimitQueue } from '../../src/server/ai/rateLimitQueue.js';
 import { GeminiService } from '../../src/server/ai/geminiService.js';
 
 describe('RateLimitQueue & GeminiService', () => {
@@ -21,6 +21,42 @@ describe('RateLimitQueue & GeminiService', () => {
     expect(result).toBe('ok');
     expect(attempts).toBe(2);
     expect(delays.some((d) => d >= 1000)).toBe(true);
+  });
+
+  it('throws QuotaExhaustedError after 429 retries and preserves the original cause', async () => {
+    const originalError = Object.assign(new Error('Too Many Requests'), { status: 429 });
+    const queue = new RateLimitQueue({ rpmLimit: 60, maxRetries: 1, sleepFn: async () => {} });
+    let attempts = 0;
+
+    const result = queue.enqueue(async () => {
+      attempts++;
+      throw originalError;
+    });
+
+    await expect(result).rejects.toBeInstanceOf(QuotaExhaustedError);
+    await expect(result).rejects.toMatchObject({
+      name: 'QuotaExhaustedError',
+      cause: originalError,
+    });
+    expect(attempts).toBe(2);
+  });
+
+  it('throws QuotaExhaustedError when the error message indicates exhausted quota', async () => {
+    const originalError = new Error('RESOURCE_EXHAUSTED: quota exceeded');
+    const queue = new RateLimitQueue({ rpmLimit: 60, maxRetries: 1, sleepFn: async () => {} });
+    let attempts = 0;
+
+    const result = queue.enqueue(async () => {
+      attempts++;
+      throw originalError;
+    });
+
+    await expect(result).rejects.toBeInstanceOf(QuotaExhaustedError);
+    await expect(result).rejects.toMatchObject({
+      name: 'QuotaExhaustedError',
+      cause: originalError,
+    });
+    expect(attempts).toBe(2);
   });
 
   it('parses structured JSON evaluation and clamps selectedCvId to an existing CV', async () => {
