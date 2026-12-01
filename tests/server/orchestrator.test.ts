@@ -280,7 +280,7 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
     expect(db.listOpportunities({ type: 'teknokent_email' })).toHaveLength(1);
   });
 
-  it('skips blocked targets on re-scan and never re-sends a completed record', async () => {
+  it('skips blocked targets (completed or rejected) on re-scan and never re-sends them', async () => {
     const cv = insertDefaultCv(db, tmpDir);
     const hub = new SseHub();
 
@@ -288,6 +288,9 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
     db.setOpportunityStatus(blockedJob.id, 'completed');
     const blockedCompany = upsertCompanyEmail(db, 'ik@done.test');
     db.setOpportunityStatus(blockedCompany.id, 'completed');
+    const rejectedJob = upsertJob(db, 'https://www.linkedin.com/jobs/view/66');
+    db.setOpportunityStatus(rejectedJob.id, 'rejected');
+    const rejectedBefore = db.getOpportunityById(rejectedJob.id)!;
 
     const evaluateSpy = vi.fn().mockResolvedValue({
       score: 80,
@@ -299,13 +302,22 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
     const applyJobSpy = vi.fn();
     const sendEmailSpy = vi.fn();
     const searchJobsSpy = vi.fn().mockResolvedValue([
-      // The completed target, disguised with tracking params that
-      // normalizeJobUrl must strip back to the blocked dedupe key.
+      // Both blocked targets (completed + rejected), each disguised with
+      // tracking params that normalizeJobUrl must strip back to the blocked
+      // dedupe key.
       {
         title: 'Blocked',
         company: 'Acme',
         city: 'İstanbul',
         sourceUrl: 'https://www.linkedin.com/jobs/view/77?utm_source=rec',
+        applyMode: 'easy_apply',
+        rawDescription: 'x',
+      },
+      {
+        title: 'Rejected',
+        company: 'Acme',
+        city: 'İstanbul',
+        sourceUrl: 'https://www.linkedin.com/jobs/view/66?trk=promo',
         applyMode: 'easy_apply',
         rawDescription: 'x',
       },
@@ -341,17 +353,22 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
         hub.getSnapshot().activeScan === null,
     );
 
-    // Only the new listing was evaluated; the blocked target stayed untouched.
+    // Only the new listing was evaluated; both blocked targets stayed untouched.
     expect(evaluateSpy).toHaveBeenCalledTimes(1);
     const blocked = db.getOpportunityById(blockedJob.id)!;
     expect(blocked.status).toBe('completed');
     expect(blocked.score).toBeNull();
+    expect(db.getOpportunityById(rejectedJob.id)!.status).toBe('rejected');
+    expect(db.getOpportunityById(rejectedJob.id)!.score).toBeNull();
+    expect(db.getOpportunityById(rejectedJob.id)).toEqual(rejectedBefore); // no re-scan write at all
 
-    // Completed records can never be re-approved into a duplicate send.
+    // Completed and rejected records can never be re-approved into a duplicate send.
     const jobApprove = await request(app).post(`/api/opportunities/${blockedJob.id}/approve`).send({});
     expect(jobApprove.status).toBe(409);
     const emailApprove = await request(app).post(`/api/opportunities/${blockedCompany.id}/approve`).send({});
     expect(emailApprove.status).toBe(409);
+    const rejectedApprove = await request(app).post(`/api/opportunities/${rejectedJob.id}/approve`).send({});
+    expect(rejectedApprove.status).toBe(409);
     expect(applyJobSpy).not.toHaveBeenCalled();
     expect(sendEmailSpy).not.toHaveBeenCalled();
   });
