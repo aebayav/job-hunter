@@ -36,13 +36,18 @@ export class CvService {
     const filePath = path.join(this.storageDir, `${randomUUID()}.pdf`);
     fs.writeFileSync(filePath, params.buffer);
 
-    return this.db.insertCv({
-      label: params.label,
-      originalName: params.originalName,
-      filePath,
-      extractedText: text,
-      isDefault: params.isDefault,
-    });
+    try {
+      return this.db.insertCv({
+        label: params.label,
+        originalName: params.originalName,
+        filePath,
+        extractedText: text,
+        isDefault: params.isDefault,
+      });
+    } catch (error) {
+      fs.rmSync(filePath, { force: true });
+      throw error;
+    }
   }
 
   removeCv(id: number): void {

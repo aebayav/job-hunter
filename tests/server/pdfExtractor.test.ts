@@ -38,4 +38,15 @@ describe('CvService & PDF extraction', () => {
     expect(fs.existsSync(saved.filePath)).toBe(true);
     expect(db.listCvs()).toHaveLength(1);
   });
+
+  it('removes the stored PDF and rethrows when the DB insert fails', async () => {
+    vi.spyOn(db, 'insertCv').mockImplementation(() => {
+      throw new Error('insert failed');
+    });
+    const svc = new CvService(db, tmpDir, async () => 'Ad Soyad - Senior TypeScript & Go Developer');
+    await expect(
+      svc.uploadCv({ originalName: 'ozgecmis.pdf', label: 'Backend CV', buffer: Buffer.from('%PDF-1.4 dummy') })
+    ).rejects.toThrow('insert failed');
+    expect(fs.readdirSync(tmpDir)).toHaveLength(0);
+  });
 });
