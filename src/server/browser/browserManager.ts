@@ -1,0 +1,205 @@
+import { chromium, type BrowserContext } from 'playwright';
+import type { BrowserState } from '../../shared/types.js';
+import type { SseHub } from '../events/sseHub.js';
+
+type AuthWallSnapshot = {
+  url: string;
+  title: string;
+  bodyText: string;
+};
+
+type Launcher = (profileDir: string) => Promise<BrowserContext>;
+
+const isMissingChromiumBinary = (error: unknown): boolean =>
+  error instanceof Error && /executable doesn't exist at/i.test(error.message);
+
+const launchPersistentContext: Launcher = async (profileDir) => {
+  const options = {
+    headless: false,
+    viewport: { width: 1366, height: 860 },
+  } as const;
+
+  try {
+    return await chromium.launchPersistentContext(profileDir, options);
+  } catch (error) {
+    if (!isMissingChromiumBinary(error)) {
+      throw error;
+    }
+
+    return chromium.launchPersistentContext(profileDir, {
+      ...options,
+      channel: 'chrome',
+    });
+  }
+};
+
+export function detectAuthOrCaptchaWall(
+  snapshot: AuthWallSnapshot,
+): { blocked: boolean; reason?: string } {
+  let url: URL | undefined;
+  try {
+    url = new URL(snapshot.url);
+  } catch {
+    // Text-based CAPTCHA checks can still identify a challenge on malformed URLs.
+  }
+
+  const host = url?.hostname.toLowerCase() ?? '';
+  const path = url?.pathname.toLowerCase() ?? '';
+  const isLinkedIn = host === 'linkedin.com' || host.endsWith('.linkedin.com');
+  const isKariyer = host === 'kariyer.net' || host.endsWith('.kariyer.net');
+
+  if (
+    (isLinkedIn && /\/(?:login|checkpoint|authwall|uas\/login|challenge)(?:\/|$)/i.test(path)) ||
+    (isKariyer && /\/(?:login|giris|uye-giris|account\/login)(?:\/|$)/i.test(path))
+  ) {
+    return { blocked: true, reason: 'Login or security checkpoint detected' };
+  }
+
+  const challengeText = `${snapshot.title}\n${snapshot.bodyText}`.toLowerCase();
+  if (
+    /\bcaptcha\b|security verification|verify (?:that )?you(?:'|’)re human|verify you are human|prove you(?:'|’)re human|robot check|unusual activity/i.test(
+      challengeText,
+    )
+  ) {
+    return { blocked: true, reason: 'CAPTCHA or security verification detected' };
+  }
+
+  return { blocked: false };
+}
+
+export class BrowserManager {
+  private readonly profileDir: string;
+  private readonly sseHub: SseHub;
+  private readonly launcher: Launcher;
+  private context: BrowserContext | null = null;
+  private contextPromise: Promise<BrowserContext> | null = null;
+  private mutex: Promise<void> = Promise.resolve();
+  private loginPause: {
+    promise: Promise<void>;
+    resolve: () => void;
+    previousState: BrowserState;
+    previousMessage: string;
+  } | null = null;
+
+  constructor(opts: {
+    profileDir: string;
+    sseHub: SseHub;
+    launcher?: Launcher;
+  }) {
+    this.profileDir = opts.profileDir;
+    this.sseHub = opts.sseHub;
+    this.launcher = opts.launcher ?? launchPersistentContext;
+  }
+
+  async ensureContext(): Promise<BrowserContext> {
+    if (this.context) {
+      return this.context;
+    }
+    if (this.contextPromise) {
+      return this.contextPromise;
+    }
+
+    const launchPromise = this.launcher(this.profileDir).then((context) => {
+      this.context = context;
+      context.on('close', () => {
+        if (this.context === context) {
+          this.context = null;
+          this.sseHub.publishStatus({ browserState: 'closed', browserMessage: '' });
+        }
+      });
+      this.sseHub.publishStatus({ browserState: 'idle', browserMessage: '' });
+      return context;
+    });
+
+    this.contextPromise = launchPromise;
+    try {
+      return await launchPromise;
+    } finally {
+      if (this.contextPromise === launchPromise) {
+        this.contextPromise = null;
+      }
+    }
+  }
+
+  runExclusive<T>(label: string, fn: (ctx: BrowserContext) => Promise<T>): Promise<T> {
+    const task = this.mutex.then(async () => {
+      const context = await this.ensureContext();
+      this.sseHub.publishStatus({ browserState: 'busy', browserMessage: label });
+      try {
+        return await fn(context);
+      } finally {
+        const currentState = this.sseHub.getSnapshot().browserState;
+        if (currentState === 'busy') {
+          this.sseHub.publishStatus({ browserState: 'idle', browserMessage: '' });
+        }
+      }
+    });
+
+    this.mutex = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
+  waitForUserLogin(reason: string): Promise<void> {
+    if (this.loginPause) {
+      return this.loginPause.promise;
+    }
+
+    let resolve!: () => void;
+    const promise = new Promise<void>((complete) => {
+      resolve = complete;
+    });
+    const snapshot = this.sseHub.getSnapshot();
+    this.loginPause = {
+      promise,
+      resolve,
+      previousState: snapshot.browserState,
+      previousMessage: snapshot.browserMessage,
+    };
+    this.sseHub.publishStatus({
+      browserState: 'waiting_for_user_login',
+      browserMessage: reason,
+    });
+    return promise;
+  }
+
+  resumeUserLogin(): void {
+    const pause = this.loginPause;
+    if (!pause) {
+      return;
+    }
+
+    this.loginPause = null;
+    this.sseHub.publishStatus({
+      browserState: pause.previousState,
+      browserMessage: pause.previousMessage,
+    });
+    pause.resolve();
+  }
+
+  async openUrlInTab(url: string): Promise<void> {
+    const context = await this.ensureContext();
+    const page = context.pages()[0] ?? (await context.newPage());
+    await page.goto(url);
+    await page.bringToFront();
+  }
+
+  async close(): Promise<void> {
+    const context =
+      this.context ??
+      (this.contextPromise ? await this.contextPromise.catch(() => null) : null);
+    try {
+      if (context) {
+        await context.close();
+      }
+    } finally {
+      if (this.context === context) {
+        this.context = null;
+      }
+      this.resumeUserLogin();
+      this.sseHub.publishStatus({ browserState: 'closed', browserMessage: '' });
+    }
+  }
+}
