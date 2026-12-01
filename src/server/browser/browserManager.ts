@@ -74,6 +74,8 @@ export class BrowserManager {
   private context: BrowserContext | null = null;
   private contextPromise: Promise<BrowserContext> | null = null;
   private mutex: Promise<void> = Promise.resolve();
+  private closing = false;
+  private closePromise: Promise<void> | null = null;
   private loginPause: {
     promise: Promise<void>;
     resolve: () => void;
@@ -92,6 +94,13 @@ export class BrowserManager {
   }
 
   async ensureContext(): Promise<BrowserContext> {
+    if (this.closing) {
+      throw new Error('BrowserManager is closing');
+    }
+    return this.ensureContextInternal();
+  }
+
+  private async ensureContextInternal(): Promise<BrowserContext> {
     if (this.context) {
       return this.context;
     }
@@ -122,8 +131,12 @@ export class BrowserManager {
   }
 
   runExclusive<T>(label: string, fn: (ctx: BrowserContext) => Promise<T>): Promise<T> {
+    if (this.closing) {
+      return Promise.reject(new Error('BrowserManager is closing'));
+    }
+
     const task = this.mutex.then(async () => {
-      const context = await this.ensureContext();
+      const context = await this.ensureContextInternal();
       this.sseHub.publishStatus({ browserState: 'busy', browserMessage: label });
       try {
         return await fn(context);
@@ -143,6 +156,9 @@ export class BrowserManager {
   }
 
   waitForUserLogin(reason: string): Promise<void> {
+    if (this.closing) {
+      return Promise.resolve();
+    }
     if (this.loginPause) {
       return this.loginPause.promise;
     }
@@ -180,26 +196,50 @@ export class BrowserManager {
   }
 
   async openUrlInTab(url: string): Promise<void> {
-    const context = await this.ensureContext();
-    const page = context.pages()[0] ?? (await context.newPage());
-    await page.goto(url);
-    await page.bringToFront();
+    await this.runExclusive('Opening URL', async (context) => {
+      const page = context.pages()[0] ?? (await context.newPage());
+      await page.goto(url);
+      await page.bringToFront();
+    });
   }
 
-  async close(): Promise<void> {
-    const context =
-      this.context ??
-      (this.contextPromise ? await this.contextPromise.catch(() => null) : null);
-    try {
-      if (context) {
-        await context.close();
-      }
-    } finally {
-      if (this.context === context) {
-        this.context = null;
-      }
-      this.resumeUserLogin();
-      this.sseHub.publishStatus({ browserState: 'closed', browserMessage: '' });
+  close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
     }
+
+    this.closing = true;
+    this.resumeUserLogin();
+    const shutdown = this.mutex.then(async () => {
+      const context =
+        this.context ??
+        (this.contextPromise ? await this.contextPromise.catch(() => null) : null);
+      try {
+        if (context) {
+          await context.close();
+        }
+      } finally {
+        if (this.context === context) {
+          this.context = null;
+        }
+        this.sseHub.publishStatus({ browserState: 'closed', browserMessage: '' });
+      }
+    });
+    this.closePromise = shutdown.then(
+      () => {
+        this.closing = false;
+        this.closePromise = null;
+      },
+      (error: unknown) => {
+        this.closing = false;
+        this.closePromise = null;
+        throw error;
+      },
+    );
+    this.mutex = this.closePromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return this.closePromise;
   }
 }

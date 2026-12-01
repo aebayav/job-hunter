@@ -65,4 +65,162 @@ describe('BrowserManager & auth/CAPTCHA wall detection', () => {
     await p;
     expect(resumed).toBe(true);
   });
+
+  it('serializes openUrlInTab after an in-flight exclusive browser task', async () => {
+    const events: string[] = [];
+    let releaseTask!: () => void;
+    let signalTaskStarted!: () => void;
+    const taskGate = new Promise<void>((resolve) => { releaseTask = resolve; });
+    const taskStarted = new Promise<void>((resolve) => { signalTaskStarted = resolve; });
+    const page = {
+      goto: vi.fn(async () => { events.push('navigation:start'); }),
+      bringToFront: vi.fn(async () => { events.push('navigation:end'); }),
+    };
+    const context = {
+      on: vi.fn(),
+      pages: () => [page],
+      newPage: vi.fn(),
+      close: vi.fn(),
+    };
+    const mgr = new BrowserManager({
+      profileDir: 'data/test',
+      sseHub: new SseHub(),
+      launcher: async () => context as any,
+    });
+
+    const activeTask = mgr.runExclusive('active task', async () => {
+      events.push('task:start');
+      signalTaskStarted();
+      await taskGate;
+      events.push('task:end');
+    });
+    await taskStarted;
+
+    const navigation = mgr.openUrlInTab('https://example.com');
+    await Promise.resolve();
+    const eventsBeforeTaskRelease = [...events];
+
+    releaseTask();
+    await Promise.all([activeTask, navigation]);
+    expect(eventsBeforeTaskRelease).toEqual(['task:start']);
+    expect(events).toEqual([
+      'task:start',
+      'task:end',
+      'navigation:start',
+      'navigation:end',
+    ]);
+  });
+
+  it('waits for active exclusive work before closing and rejects new work during shutdown', async () => {
+    let contextClosed = false;
+    let releaseTask!: () => void;
+    let signalTaskStarted!: () => void;
+    const taskGate = new Promise<void>((resolve) => { releaseTask = resolve; });
+    const taskStarted = new Promise<void>((resolve) => { signalTaskStarted = resolve; });
+    const context = {
+      on: vi.fn(),
+      pages: () => [],
+      close: vi.fn(async () => { contextClosed = true; }),
+    };
+    const mgr = new BrowserManager({
+      profileDir: 'data/test',
+      sseHub: new SseHub(),
+      launcher: async () => context as any,
+    });
+
+    const activeTask = mgr.runExclusive('active task', async () => {
+      signalTaskStarted();
+      await taskGate;
+      if (contextClosed) {
+        throw new Error('Target page, context or browser has been closed');
+      }
+    });
+    await taskStarted;
+
+    const shutdown = mgr.close();
+    let lateTaskStarted = false;
+    const lateTask = mgr.runExclusive('late task', async () => {
+      lateTaskStarted = true;
+    });
+    const lateTaskResult = lateTask.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    const activeTaskResult = activeTask.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    const closedBeforeTaskFinished = contextClosed;
+
+    releaseTask();
+    await shutdown;
+    const [activeTaskError, lateTaskError] = await Promise.all([
+      activeTaskResult,
+      lateTaskResult,
+    ]);
+
+    expect(closedBeforeTaskFinished).toBe(false);
+    expect(activeTaskError).toBeNull();
+    expect(lateTaskError).toBeInstanceOf(Error);
+    expect((lateTaskError as Error).message).toBe('BrowserManager is closing');
+    expect(lateTaskStarted).toBe(false);
+    expect(contextClosed).toBe(true);
+  });
+
+  it('resumes a login pause so shutdown can wait for the active task to settle', async () => {
+    const hub = new SseHub();
+    const context = {
+      on: vi.fn(),
+      pages: () => [],
+      close: vi.fn(),
+    };
+    const mgr = new BrowserManager({
+      profileDir: 'data/test',
+      sseHub: hub,
+      launcher: async () => context as any,
+    });
+    let signalLoginWait!: () => void;
+    const loginWaiting = new Promise<void>((resolve) => { signalLoginWait = resolve; });
+    const activeTask = mgr.runExclusive('login task', async () => {
+      const pause = mgr.waitForUserLogin('Please sign in');
+      signalLoginWait();
+      await pause;
+    });
+
+    await loginWaiting;
+    const shutdown = mgr.close();
+    const stateAfterShutdownRequested = hub.getSnapshot().browserState;
+    mgr.resumeUserLogin();
+    await Promise.all([activeTask, shutdown]);
+
+    expect(stateAfterShutdownRequested).not.toBe('waiting_for_user_login');
+    expect(context.close).toHaveBeenCalledOnce();
+  });
+
+  it('does not start a new login pause after shutdown has begun', async () => {
+    let finishClose!: () => void;
+    const closeGate = new Promise<void>((resolve) => { finishClose = resolve; });
+    const hub = new SseHub();
+    const context = {
+      on: vi.fn(),
+      pages: () => [],
+      close: vi.fn(async () => { await closeGate; }),
+    };
+    const mgr = new BrowserManager({
+      profileDir: 'data/test',
+      sseHub: hub,
+      launcher: async () => context as any,
+    });
+
+    await mgr.ensureContext();
+    const shutdown = mgr.close();
+    const loginPause = mgr.waitForUserLogin('Please sign in');
+    const waitingForLoginDuringShutdown =
+      hub.getSnapshot().browserState === 'waiting_for_user_login';
+    mgr.resumeUserLogin();
+    finishClose();
+    await Promise.all([shutdown, loginPause]);
+
+    expect(waitingForLoginDuringShutdown).toBe(false);
+  });
 });
