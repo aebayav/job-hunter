@@ -108,6 +108,26 @@ export interface TechnoparkSeed {
   isCustom: boolean;
 }
 
+/** A job listing discovered by a read-only platform scan (LinkedIn / Kariyer.net). */
+export interface DiscoveredJob {
+  title: string;
+  company: string;
+  city: string;
+  sourceUrl: string;
+  applyMode: 'easy_apply' | 'external';
+  rawDescription: string;
+}
+
+/** A technopark company whose website exposed at least one real email address. */
+export interface DiscoveredCompanyEmail {
+  companyName: string;
+  city: string;
+  websiteUrl: string;
+  sourceDirectoryUrl: string;
+  rawDescription: string;
+  emails: { email: string; emailType: 'hr' | 'general' }[];
+}
+
 export interface LiveSystemStatus {
   browserState: BrowserState;
   browserMessage: string;
