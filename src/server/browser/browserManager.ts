@@ -64,6 +64,16 @@ export function detectAuthOrCaptchaWall(
     return { blocked: true, reason: 'CAPTCHA or security verification detected' };
   }
 
+  // WAF / bot-koruma reddi: sayfa normal URL'de döner ama erişim engellenir.
+  // Hiçbir bypass denenmez; kullanıcıya devredilir.
+  if (
+    /access to this page has been denied|eri[sş]im engellendi|eri[sş]iminiz engellendi|request blocked|access denied\b|\b403 forbidden\b|rate limit exceeded|too many requests/i.test(
+      challengeText,
+    )
+  ) {
+    return { blocked: true, reason: 'Erişim engelleme / bot koruması algılandı' };
+  }
+
   return { blocked: false };
 }
 

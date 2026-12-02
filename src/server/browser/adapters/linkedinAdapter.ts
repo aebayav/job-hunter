@@ -1,4 +1,4 @@
-import type { BrowserContext, ElementHandle } from 'playwright';
+import type { BrowserContext, ElementHandle, Page } from 'playwright';
 import type { GeminiService } from '../../ai/geminiService.js';
 import type { BrowserManager } from '../browserManager.js';
 import { normalizeJobUrl } from '../../db/database.js';
@@ -68,6 +68,89 @@ async function readLinkedInCard(card: ElementHandle<Element>): Promise<LinkedInC
 }
 
 /**
+ * Çıkış yapılmış ziyaretçileri LinkedIn artık tek ilanlık bir "search-results"
+ * sayfasına yönlendiriyor; tam liste oturum açmadan görünmez. Bu durum
+ * algılandığında tarama Giriş Bekleniyor'da duraklar (bkz. searchJobs).
+ */
+async function detectLoggedOutResultsWall(page: Page): Promise<boolean> {
+  try {
+    if (!page.url().includes('/jobs/search-results/')) return false;
+        const evidence = await page
+      .evaluate(() => {
+        const jobAnchors = document.querySelectorAll('a[href*="/jobs/view/"]').length;
+        // Çıkış yapılmış üstbilgide /login köprüsü her durumda bulunur; metin
+        // filtresi yeni SPA'nın ikon-düğmeleri nedeniyle eşleşmeyebilir.
+        const loginHref = document.querySelector('a[href*="/login" i], a[href*="signup" i]');
+        return { jobAnchors, hasLoginHref: loginHref !== null };
+      })
+      .catch(() => null);
+    if (!evidence) return false;
+    const walled = evidence.jobAnchors <= 1 && evidence.hasLoginHref;
+    console.warn(
+      `[linkedinAdapter] cikis-yapilmis duvar kontrol — jobCapa=${evidence.jobAnchors} girisKopegu=${evidence.hasLoginHref} sonuc=${walled}`,
+    );
+    return walled;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Yeni LinkedIn arama arayüzü kart kapsayıcılarında rastgele/karıştırılmış
+ * sınıf adları kullanır — kapsayıcı seçicileri bakıma uygun değildir. Stabil
+ * sözleşme `/jobs/view/` çapalarıdır: klasik kart seçicileri yetersiz
+ * kaldığında liste çapa güdümlü bu yolla tamamlanır.
+ */
+async function extractJobsFromAnchors(
+  page: Page,
+  needed: number,
+  seenUrls: Set<string>,
+  fallbackLocation: string,
+): Promise<DiscoveredJob[]> {
+  const raw = await page
+    .evaluate(() => {
+      const out: { href: string; anchorText: string; contextText: string }[] = [];
+      for (const anchor of Array.from(document.querySelectorAll('a[href*="/jobs/view/"]')) as HTMLAnchorElement[]) {
+        const container = anchor.closest('div, li');
+        const contextText = (container?.textContent ?? anchor.textContent ?? '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 500);
+        out.push({
+          href: anchor.href,
+          anchorText: (anchor.textContent ?? '').replace(/\s+/g, ' ').trim(),
+          contextText,
+        });
+      }
+      return out;
+    })
+    .catch(() => [] as { href: string; anchorText: string; contextText: string }[]);
+
+  const jobs: DiscoveredJob[] = [];
+  for (const item of raw) {
+    if (jobs.length >= needed) break;
+    const sourceUrl = normalizeJobUrl(item.href);
+    if (!sourceUrl || seenUrls.has(sourceUrl)) continue;
+    seenUrls.add(sourceUrl);
+    const companyHint = item.contextText
+      .replace(item.anchorText, '')
+      .replace(/\s+/g, ' ')
+      .split('·')[0]
+      .trim()
+      .slice(0, 80);
+    jobs.push({
+      title: item.anchorText || 'İlan',
+      company: companyHint || item.anchorText,
+      city: parseLocationText(item.contextText, fallbackLocation),
+      sourceUrl,
+      applyMode: /kolay başvuru|easy apply/i.test(item.contextText) ? 'easy_apply' : 'external',
+      rawDescription: item.contextText.slice(0, RAW_DESCRIPTION_MAX_LENGTH),
+    });
+  }
+  return jobs;
+}
+
+/**
  * LinkedIn adapter. `searchJobs` is strictly read-only: it never clicks Apply
  * and leaves no windows open. `applyToJob` either opens an external listing in
  * a tab for the user, or drives the in-site Easy Apply flow — pausing before
@@ -99,6 +182,27 @@ export class LinkedInAdapter {
           throw new Error('LinkedIn arama sayfası açılamadı veya oturum engeli kaldı.');
         }
 
+        // Çıkış yapılmış ziyaretçileri LinkedIn artık tek ilanlık bir
+        // "search-results" sayfasına yönlendiriyor ("giriş yap" deneyimi).
+        // Bu durumda tarama, tasarlandığı gibi Giriş Bekleniyor'da duraklar;
+        // kullanıcı Playwright penceresinden bir kez giriş yaptıktan sonra
+        // arama sayfası yeniden yüklenir ve tam liste okunur.
+        if (await detectLoggedOutResultsWall(page)) {
+          await this.browserManager.waitForUserLogin(
+            'LinkedIn: ilan listesini görmek için açık tarayıcı penceresinde oturum açın, ardından panelden devam edin.',
+          );
+          const reloaded = await tryGotoWithWallGuard(
+            page,
+            searchUrl,
+            this.browserManager,
+            'LinkedIn oturumu',
+            SEARCH_LOAD_TIMEOUT_MS,
+          );
+          if (!reloaded) {
+            throw new Error('Giriş sonrası LinkedIn arama sayfası yeniden açılamadı.');
+          }
+        }
+
         await page.waitForSelector(LINKEDIN_JOB_CARD_SELECTOR, { timeout: CARD_WAIT_TIMEOUT_MS }).catch(() => undefined);
         const cards = await page.$$(LINKEDIN_JOB_CARD_SELECTOR);
         const seenUrls = new Set<string>();
@@ -117,6 +221,37 @@ export class LinkedInAdapter {
             applyMode: info.easyApply ? 'easy_apply' : 'external',
             rawDescription: info.snippet,
           });
+        }
+        if (jobs.length < limit) {
+          // Yeni arayüzde kart kapsayıcıları rastgele sınıflara sahip olabilir;
+          // /jobs/view/ çapaları stabil sözleşme olduğundan yedek yol bunlar.
+          const anchored = await extractJobsFromAnchors(page, limit - jobs.length, seenUrls, params.location).catch(
+            () => [] as DiscoveredJob[],
+          );
+          jobs.push(...anchored);
+        }
+        if (jobs.length === 0) {
+          // Canlı ayarlama göstergesi: oturum duvarı / boş sonuç / değişen
+          // biçimlendirme ayrımını loglara taşır.
+          const pageUrl = page.url();
+          const pageTitle = await page.title().catch(() => '');
+          const anchorEvidence = cards.length
+            ? ''
+            : await page
+                .evaluate(() => {
+                  const anchors = Array.from(document.querySelectorAll('a[href*="/jobs/view/"]')).slice(0, 4);
+                  return anchors
+                    .map((anchor) => {
+                      const parent = anchor.closest('div, li');
+                      const cls = (parent?.className?.toString() ?? '').slice(0, 90);
+                      return `[${cls}] ${(anchor as HTMLAnchorElement).href.slice(0, 110)}`;
+                    })
+                    .join(' || ');
+                })
+                .catch(() => '');
+          console.warn(
+            `[linkedinAdapter] 0 ilan çıkarıldı — url=${pageUrl} başlık="${pageTitle}" kartSayısı=${cards.length} capalar="${anchorEvidence}"`,
+          );
         }
       } finally {
         await page.close().catch(() => undefined);

@@ -121,12 +121,42 @@ export class KariyerNetAdapter {
         }
 
         const seenUrls = new Set<string>();
+        if (cards.length === 0) {
+          // Canlı ayarlama göstergesi: 0 kart — duvar mı, boş sonuç mu, değişen
+          // biçimlendirme mi ayrımını loglara taşır.
+          const pageUrl = page.url();
+          const pageTitle = await page.title().catch(() => '');
+          const anchorEvidence = await page
+            .evaluate(() => {
+              const anchors = Array.from(document.querySelectorAll('a[href*="/is-ilanlari/"]')).slice(0, 4);
+              return `${anchors.length} adet /is-ilanlari/ capasi — ` + anchors
+                .map((a) => (a as HTMLAnchorElement).href.slice(0, 110))
+                .join(' || ');
+            })
+            .catch(() => '');
+          console.warn(
+            `[kariyernetAdapter] 0 ilan kartı — url=${pageUrl} başlık="${pageTitle}" capalar="${anchorEvidence}"`,
+          );
+        }
+        let readFail = 0;
+        let noLink = 0;
+        let dedupeSkip = 0;
         for (const card of cards) {
           if (jobs.length >= limit) break;
           const info = await readKariyerCard(card).catch(() => null);
-          if (!info || !info.link) continue;
+          if (!info) {
+            readFail++;
+            continue;
+          }
+          if (!info.link) {
+            noLink++;
+            continue;
+          }
           const sourceUrl = normalizeJobUrl(info.link);
-          if (!sourceUrl || seenUrls.has(sourceUrl)) continue;
+          if (!sourceUrl || seenUrls.has(sourceUrl)) {
+            dedupeSkip++;
+            continue;
+          }
           seenUrls.add(sourceUrl);
           jobs.push({
             title: info.title || 'İlan',
@@ -136,6 +166,23 @@ export class KariyerNetAdapter {
             applyMode: 'external',
             rawDescription: info.snippet,
           });
+        }
+        if (jobs.length === 0) {
+          // Canlı ayarlama göstergesi: kart olup okunamaması ile kart hiç
+          // olmaması ayrımı loglara taşınır.
+          const pageUrl = page.url();
+          const pageTitle = await page.title().catch(() => '');
+          const firstCardProbe = cards.length
+            ? await cards[0]
+                .evaluate((el) => {
+                  const anchor = el as HTMLAnchorElement;
+                  return `href="${anchor.href.slice(0, 110)}" html="${el.outerHTML.slice(0, 300)}"`;
+                })
+                .catch(() => '')
+            : '';
+          console.warn(
+            `[kariyernetAdapter] 0 ilan çıkarıldı — url=${pageUrl} başlık="${pageTitle}" kartSayısı=${cards.length} okumaHatasi=${readFail} linksiz=${noLink} dedupe=${dedupeSkip} ilkKart="${firstCardProbe}"`,
+          );
         }
       } finally {
         await page.close().catch(() => undefined);

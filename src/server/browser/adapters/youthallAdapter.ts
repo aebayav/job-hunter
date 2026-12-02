@@ -33,15 +33,17 @@ export function extractYouthallListingsFromHtml(
 ): ParsedYouthallCard[] {
   const results: ParsedYouthallCard[] = [];
   const seen = new Set<string>();
-  const anchorRegex = /<a\b([^>]*href=["']([^"']*\/(?:tr\/|en\/)?jobs\/[^"'#?]+)["'][^>]*)>([\s\S]*?)<\/a>/gi;
+  // Youthall liste rotası /tr/jobs/ -> /tr/is-ilanlari/ olarak değişti;
+  // iki biçim de kabul edilir (eski bağlantılar geriye dönük uyumlu kalır).
+  const anchorRegex = /<a\b([^>]*href=["']([^"']*\/(?:tr\/|en\/)?(?:jobs|is-ilanlari)\/[^"'#?]+)["'][^>]*)>([\s\S]*?)<\/a>/gi;
 
   let match: RegExpExecArray | null;
   while ((match = anchorRegex.exec(html)) !== null) {
     const rawHref = match[2].trim();
-    // Skip root /tr/jobs or /jobs navigation links without a posting slug
+    // Skip root navigation links without a posting slug
     const slugParts = rawHref.replace(/^https?:\/\/[^/]+/i, '').split('/').filter(Boolean);
-    const jobsIdx = slugParts.findIndex((p) => p.toLowerCase() === 'jobs');
-    if (jobsIdx === -1 || slugParts.length <= jobsIdx + 1) continue;
+    const markerIdx = slugParts.findIndex((p) => /^(jobs|is-ilanlari)$/i.test(p));
+    if (markerIdx === -1 || slugParts.length <= markerIdx + 1) continue;
 
     let resolvedUrl: string;
     try {
@@ -58,7 +60,7 @@ export function extractYouthallListingsFromHtml(
     const locationMatch = inner.match(/class=["'][^"']*(?:location|city)[^"']*["'][^>]*>([\s\S]*?)<\/[a-z0-9]+>/i);
 
     const fallbackSlug = slugParts[slugParts.length - 1].replace(/-\d+$/, '').replace(/-/g, ' ');
-    const fallbackCompany = slugParts.length > jobsIdx + 2 ? slugParts[jobsIdx + 1].replace(/-/g, ' ') : 'Youthall İlanı';
+    const fallbackCompany = slugParts.length > markerIdx + 2 ? slugParts[markerIdx + 1].replace(/-/g, ' ') : 'Youthall İlanı';
 
     const title = stripTags(headingMatch?.[1] ?? '') || stripTags(inner) || fallbackSlug;
     const company = stripTags(companyMatch?.[1] ?? '') || fallbackCompany;
@@ -80,7 +82,7 @@ export class YouthallAdapter {
   async searchJobs(params: { keywords: string; location: string; limit?: number }): Promise<DiscoveredJob[]> {
     const limit = Math.max(1, Math.min(params.limit ?? DEFAULT_LIMIT, 40));
     const searchQuery = [params.keywords.trim(), params.location.trim()].filter(Boolean).join(' ');
-    const searchUrl = `${YOUTHALL_BASE}/tr/jobs/?search=${encodeURIComponent(searchQuery)}`;
+    const searchUrl = `${YOUTHALL_BASE}/tr/is-ilanlari/?search=${encodeURIComponent(searchQuery)}`;
 
     return this.browserManager.runExclusive('Youthall ilan taraması', async (ctx: BrowserContext) => {
       const page = await ctx.newPage();
@@ -97,6 +99,16 @@ export class YouthallAdapter {
         await delay(1200);
         const html = await page.content();
         const cards = extractYouthallListingsFromHtml(html, YOUTHALL_BASE).slice(0, limit);
+        if (cards.length === 0) {
+          // Canlı ayarlama göstergesi: 0 kart — duvar mı, JS ile geç yüklenen
+          // liste mi, değişen biçimlendirme mi ayrımını loglara taşır.
+          const pageUrl = page.url();
+          const pageTitle = await page.title().catch(() => '');
+          const rawJobAnchors = (html.match(/href=["'][^"']*\/(?:tr\/|en\/)?jobs\/[^"'#?]+["']/gi) ?? []).slice(0, 4);
+          console.warn(
+            `[youthallAdapter] 0 ilan kartı — url=${pageUrl} başlık="${pageTitle}" hamCapalar="${rawJobAnchors.join(' || ')}"`,
+          );
+        }
         const jobs: DiscoveredJob[] = [];
 
         for (const card of cards) {
