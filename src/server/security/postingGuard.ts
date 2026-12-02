@@ -6,6 +6,7 @@ const HIDDEN_STYLE_PATTERN =
 
 const ZERO_WIDTH_AND_BIDI = /[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
 const MIXED_SCRIPT_WORD = /\b(?:[A-Za-zÇĞİÖŞÜçğıöşü]+[\u0400-\u04FF]+|[\u0400-\u04FF]+[A-Za-zÇĞİÖŞÜçğıöşü]+)\b/g;
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 
 function decodeHtmlEntities(input: string): string {
   return input
@@ -17,6 +18,64 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#39;/gi, "'")
     .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
     .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(parseInt(dec, 10)));
+}
+
+function isHiddenAttributes(attrs: string): boolean {
+  const withoutStyleValues = attrs.replace(/=\s*(?:"[^"]*"|'[^']*')/g, '=""');
+  if (/(?:^|\s)hidden(?:\s|=|$)/i.test(withoutStyleValues)) return true;
+  if (/aria-hidden\s*=\s*(?:"true"|'true'|true)\b/i.test(attrs)) return true;
+  const styleMatch = attrs.match(/style\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  if (!styleMatch) return false;
+  const rawStyle = decodeHtmlEntities((styleMatch[1] ?? styleMatch[2] ?? '').replace(/\/\*[\s\S]*?\*\//g, ''));
+  return HIDDEN_STYLE_PATTERN.test(rawStyle);
+}
+
+function stripHiddenHtmlElements(html: string, hiddenPayloads: string[]): string {
+  const tagToken = /<\/?([a-zA-Z0-9:-]+)\b([^>]*)>/g;
+  let result = '';
+  let cursor = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = tagToken.exec(html)) !== null) {
+    const fullTag = match[0];
+    const isClosing = fullTag.startsWith('</');
+    const tagName = match[1].toLowerCase();
+    const attrs = match[2] ?? '';
+    const selfClosing = fullTag.endsWith('/>') || VOID_TAGS.has(tagName);
+
+    if (!isClosing && !selfClosing && isHiddenAttributes(attrs)) {
+      result += html.slice(cursor, match.index) + ' ';
+      const hiddenContentStart = tagToken.lastIndex;
+      let depth = 1;
+      let innerEnd = html.length;
+      let afterClose = html.length;
+
+      let innerMatch: RegExpExecArray | null;
+      while ((innerMatch = tagToken.exec(html)) !== null) {
+        const innerFull = innerMatch[0];
+        const innerName = innerMatch[1].toLowerCase();
+        if (innerName !== tagName) continue;
+        if (innerFull.startsWith('</')) {
+          depth -= 1;
+          if (depth === 0) {
+            innerEnd = innerMatch.index;
+            afterClose = tagToken.lastIndex;
+            break;
+          }
+        } else if (!innerFull.endsWith('/>') && !VOID_TAGS.has(innerName)) {
+          depth += 1;
+        }
+      }
+
+      const plainInner = decodeHtmlEntities(html.slice(hiddenContentStart, innerEnd).replace(/<[^>]+>/g, ' ')).trim();
+      if (plainInner.length > 0) hiddenPayloads.push(plainInner);
+      cursor = afterClose;
+      tagToken.lastIndex = afterClose;
+    }
+  }
+
+  result += html.slice(cursor);
+  return result;
 }
 
 function extractUnicodeTagRuns(text: string): { stripped: string; decodedRuns: string[] } {
@@ -64,27 +123,12 @@ export function sanitizeAndInspectPosting(rawInput: string): {
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
 
-  // Remove HTML elements explicitly hidden via `hidden`, `aria-hidden="true"`, or CSS style.
-  const elementTagRegex = /<([a-zA-Z0-9:-]+)\b([^>]*)>([\s\S]*?)<\/\1>/g;
-  let prev = '';
-  while (prev !== working) {
-    prev = working;
-    working = working.replace(elementTagRegex, (full, _tag: string, attrs: string, inner: string) => {
-      const hasHiddenAttr = /(?:^|\s)hidden(?:\s|=|$)/i.test(attrs) || /aria-hidden\s*=\s*["']?true["']?/i.test(attrs);
-      const styleMatch = attrs.match(/style\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-      const rawStyle = decodeHtmlEntities((styleMatch?.[1] ?? styleMatch?.[2] ?? '').replace(/\/\*[\s\S]*?\*\//g, ''));
-      if (hasHiddenAttr || HIDDEN_STYLE_PATTERN.test(rawStyle)) {
-        const plainInner = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ')).trim();
-        if (plainInner.length > 0) hiddenPayloads.push(plainInner);
-        return ' ';
-      }
-      return full;
-    });
-  }
+  // Balanced removal of hidden elements at any nesting depth inside <html>/<body>.
+  working = stripHiddenHtmlElements(working, hiddenPayloads);
 
   // Strip remaining HTML tags into readable plain text.
   working = working
-    .replace(/<(br|p|div|li|tr|h[1-6]|section|article)\b[^>]*>/gi, '\n')
+    .replace(/<(br|p|div|li|tr|h[1-6]|section|article|main|header)\b[^>]*>/gi, '\n')
     .replace(/<[^>]+>/g, ' ');
   working = decodeHtmlEntities(working);
 
