@@ -94,33 +94,42 @@ const RAW_DESCRIPTION_MAX_LENGTH = 4000;
  * excluding social media, the technopark's own domain (and its subdomains),
  * non-page assets and non-http(s) schemes. One link per external host.
  */
-async function extractDirectoryCompanyLinks(page: Page, directoryUrl: string): Promise<DirectoryCompanyLink[]> {
-  return page.evaluate((url) => {
-    let directoryHost = '';
-    try {
-      directoryHost = new URL(url).hostname.replace(/^www\./i, '').toLowerCase();
-    } catch {
-      return [];
-    }
-
-    const companies: { name: string; url: string; contextText: string }[] = [];
-    const seenHosts = new Set<string>();
-    for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
-      const rawHref = anchor.getAttribute('href') ?? '';
-      if (/^(mailto:|tel:|javascript:)/i.test(rawHref)) continue;
-      let linkUrl: URL;
+export async function extractDirectoryCompanyLinks(
+  page: Page,
+  directoryUrl: string,
+): Promise<DirectoryCompanyLink[]> {
+  return page.evaluate(
+    (url: string, patterns: { socialMediaSource: string; nonPageAssetSource: string }) => {
+      let directoryHost = '';
       try {
-        linkUrl = new URL(rawHref, window.location.href);
+        directoryHost = new URL(url).hostname.replace(/^www\./i, '').toLowerCase();
       } catch {
-        continue;
+        return [];
       }
-      if (linkUrl.protocol !== 'http:' && linkUrl.protocol !== 'https:') continue;
-      const host = linkUrl.hostname.replace(/^www\./i, '').toLowerCase();
-      if (!host || host === directoryHost || host.endsWith(`.${directoryHost}`) || directoryHost.endsWith(`.${host}`)) {
-        continue;
-      }
-      if (SOCIAL_MEDIA_HOST_PATTERN.test(host)) continue;
-      if (NON_PAGE_ASSET_PATTERN.test(linkUrl.pathname)) continue;
+
+      // Tarayıcı bağlamında Node tarafı sabitleri görünmez: desenler argüman olarak
+      // .source metniyle taşınır ve burada yeniden RegExp'e dönüştürülür.
+      const socialMediaPattern = new RegExp(patterns.socialMediaSource, 'i');
+      const nonPageAssetPattern = new RegExp(patterns.nonPageAssetSource, 'i');
+
+      const companies: { name: string; url: string; contextText: string }[] = [];
+      const seenHosts = new Set<string>();
+      for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
+        const rawHref = anchor.getAttribute('href') ?? '';
+        if (/^(mailto:|tel:|javascript:)/i.test(rawHref)) continue;
+        let linkUrl: URL;
+        try {
+          linkUrl = new URL(rawHref, window.location.href);
+        } catch {
+          continue;
+        }
+        if (linkUrl.protocol !== 'http:' && linkUrl.protocol !== 'https:') continue;
+        const host = linkUrl.hostname.replace(/^www\./i, '').toLowerCase();
+        if (!host || host === directoryHost || host.endsWith(`.${directoryHost}`) || directoryHost.endsWith(`.${host}`)) {
+          continue;
+        }
+        if (socialMediaPattern.test(host)) continue;
+        if (nonPageAssetPattern.test(linkUrl.pathname)) continue;
       if (seenHosts.has(host)) continue;
       seenHosts.add(host);
 
@@ -138,7 +147,7 @@ async function extractDirectoryCompanyLinks(page: Page, directoryUrl: string): P
       });
     }
     return companies;
-  }, directoryUrl);
+  }, directoryUrl, { socialMediaSource: SOCIAL_MEDIA_HOST_PATTERN.source, nonPageAssetSource: NON_PAGE_ASSET_PATTERN.source });
 }
 
 async function collectPageEmails(page: Page, emails: Map<string, ClassifiedEmail>): Promise<void> {
