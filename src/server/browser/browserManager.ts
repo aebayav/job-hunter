@@ -77,6 +77,9 @@ export function detectAuthOrCaptchaWall(
   return { blocked: false };
 }
 
+/** How long a scan may sit in "Giriş Bekleniyor" before it is cancelled. */
+const DEFAULT_LOGIN_WAIT_TIMEOUT_MS = 15 * 60_000;
+
 export class BrowserManager {
   private readonly profileDir: string;
   private readonly sseHub: SseHub;
@@ -89,18 +92,36 @@ export class BrowserManager {
   private loginPause: {
     promise: Promise<void>;
     resolve: () => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
     previousState: BrowserState;
     previousMessage: string;
   } | null = null;
+  private readonly loginWaitTimeoutMs: number;
 
   constructor(opts: {
     profileDir: string;
     sseHub: SseHub;
     launcher?: Launcher;
+    loginWaitTimeoutMs?: number;
   }) {
     this.profileDir = opts.profileDir;
     this.sseHub = opts.sseHub;
     this.launcher = opts.launcher ?? launchPersistentContext;
+    this.loginWaitTimeoutMs = opts.loginWaitTimeoutMs ?? DEFAULT_LOGIN_WAIT_TIMEOUT_MS;
+  }
+
+  /**
+   * Fails a pending login pause so the scan holding the browser lock ends
+   * with an error instead of waiting forever (which blocked every later scan:
+   * scans run one at a time through `runExclusive`).
+   */
+  private abortLoginPause(message: string): void {
+    const pause = this.loginPause;
+    if (!pause) return;
+    this.loginPause = null;
+    clearTimeout(pause.timer);
+    pause.reject(new Error(message));
   }
 
   async ensureContext(): Promise<BrowserContext> {
@@ -123,6 +144,7 @@ export class BrowserManager {
       context.on('close', () => {
         if (this.context === context) {
           this.context = null;
+          this.abortLoginPause('Tarayıcı penceresi kapatıldı; giriş beklenen tarama iptal edildi.');
           this.sseHub.publishStatus({ browserState: 'closed', browserMessage: '' });
         }
       });
@@ -174,13 +196,24 @@ export class BrowserManager {
     }
 
     let resolve!: () => void;
-    const promise = new Promise<void>((complete) => {
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((complete, fail) => {
       resolve = complete;
+      reject = fail;
     });
     const snapshot = this.sseHub.getSnapshot();
+    const timer = setTimeout(() => {
+      this.abortLoginPause(
+        `Giriş ${Math.round(this.loginWaitTimeoutMs / 60_000)} dakika içinde tamamlanmadı; tarama iptal edildi (${reason}).`,
+      );
+      this.sseHub.publishStatus({ browserState: 'idle', browserMessage: '' });
+    }, this.loginWaitTimeoutMs);
+    timer.unref?.();
     this.loginPause = {
       promise,
       resolve,
+      reject,
+      timer,
       previousState: snapshot.browserState,
       previousMessage: snapshot.browserMessage,
     };
@@ -198,6 +231,7 @@ export class BrowserManager {
     }
 
     this.loginPause = null;
+    clearTimeout(pause.timer);
     this.sseHub.publishStatus({
       browserState: pause.previousState,
       browserMessage: pause.previousMessage,

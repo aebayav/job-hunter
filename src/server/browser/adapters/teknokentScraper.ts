@@ -149,6 +149,7 @@ const MAX_CONTACT_LINK_CANDIDATES = 8;
 const MAX_CONTACT_PAGES_PER_COMPANY = 3;
 const RAW_DESCRIPTION_MAX_LENGTH = 4000;
 const FILTER_TEXT_MAX_LENGTH = 20_000;
+const COMPANY_CRAWL_CONCURRENCY = 4;
 
 const hostOf = (url: string): string => {
   try {
@@ -339,16 +340,25 @@ export class TeknokentScraper {
             throw new Error('Rehberde firma listesi bulunamadı (sayfa yapısı tanınmadı).');
           }
 
-          for (const [index, company] of companies.entries()) {
-            if (foundCount >= maxCompanies) break;
-            params.onProgress?.(
-              `${directory.name}: ${index + 1}/${companies.length} firma inceleniyor, ${foundCount} uygun bulundu`,
-            );
-            const item = await this.crawlCompanyWebsite(context, directory, company, params.keywords);
-            if (!item) continue;
-            foundCount += 1;
-            await params.onCompanyFound(item);
-          }
+          // Firmalar birkaç sekmede paralel incelenir: tek sekmeyle ~400 firmalık
+          // bir rehber firma başına ~8 sn ile saatler sürüyordu. Bulunan her
+          // firma anında kaydedilir (sonuçlar tarama bitmeden görünür).
+          let nextIndex = 0;
+          let checked = 0;
+          const worker = async (): Promise<void> => {
+            while (nextIndex < companies.length && foundCount < maxCompanies) {
+              const company = companies[nextIndex++];
+              const item = await this.crawlCompanyWebsite(context, directory, company, params.keywords);
+              checked += 1;
+              params.onProgress?.(
+                `${directory.name}: ${checked}/${companies.length} firma incelendi, ${foundCount} uygun bulundu`,
+              );
+              if (!item || foundCount >= maxCompanies) continue;
+              foundCount += 1;
+              await params.onCompanyFound(item);
+            }
+          };
+          await Promise.all(Array.from({ length: COMPANY_CRAWL_CONCURRENCY }, () => worker()));
         } finally {
           await page.close().catch(() => undefined);
         }

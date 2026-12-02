@@ -175,7 +175,15 @@ export class LinkedInAdapter {
       const jobs: DiscoveredJob[] = [];
       const page = await context.newPage();
       try {
-        const searchUrl = `${LINKEDIN_SEARCH_URL}?keywords=${encodeURIComponent(params.keywords)}&location=${encodeURIComponent(params.location)}`;
+        // /jobs/search-results/ ("AI search") rotası `location` parametresini
+        // yok sayıp profil konumuna göre sonuç döndürüyor; konum sorgu metnine
+        // de eklenir ("Junior DevOps Engineer Ankara").
+        const location = params.location.trim();
+        const query =
+          location && !params.keywords.toLocaleLowerCase('tr-TR').includes(location.toLocaleLowerCase('tr-TR'))
+            ? `${params.keywords} ${location}`
+            : params.keywords;
+        const searchUrl = `${LINKEDIN_SEARCH_URL}?keywords=${encodeURIComponent(query)}&location=${encodeURIComponent(location)}`;
         const loaded = await tryGotoWithWallGuard(
           page,
           searchUrl,

@@ -485,6 +485,18 @@ export class AppDatabase {
     return this.getScanRun(Number(result.lastInsertRowid))!;
   }
 
+  /**
+   * Scans run in memory; after a restart no worker owns a 'running' row any
+   * more. Marks them failed so the UI never shows a scan that cannot finish.
+   */
+  failInterruptedScanRuns(message: string): number {
+    return Number(
+      this.db
+        .prepare("UPDATE scan_runs SET status = 'failed', error_message = ?, finished_at = ? WHERE status = 'running'")
+        .run(message, now()).changes,
+    );
+  }
+
   updateScanRun(
     id: number,
     patch: Partial<Pick<ScanRun, 'status' | 'discoveredCount' | 'processedCount' | 'errorMessage'>>,

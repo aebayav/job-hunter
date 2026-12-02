@@ -375,6 +375,48 @@ describe('ScanOrchestrator runtime behaviors behind the HTTP API', () => {
     expect(sendEmailSpy).not.toHaveBeenCalled();
   });
 
+  it('runs one search per comma-separated keyword and drops jobs outside the requested city', async () => {
+    const hub = new SseHub();
+    const searchJobsSpy = vi.fn(async (params: { keywords: string }) => [
+      {
+        title: params.keywords,
+        company: params.keywords,
+        city: params.keywords, // adaptörün bozuk şehir alanı (gerçek tarama #39)
+        sourceUrl: `https://www.linkedin.com/jobs/view/${params.keywords.length}1`,
+        applyMode: 'easy_apply' as const,
+        rawDescription: `Firma${params.keywords}Istanbul, Istanbul, Türkiye · 18 hours ago`,
+      },
+      {
+        title: params.keywords,
+        company: params.keywords,
+        city: '',
+        sourceUrl: `https://www.linkedin.com/jobs/view/${params.keywords.length}2`,
+        applyMode: 'easy_apply' as const,
+        rawDescription: `Firma${params.keywords}Çankaya, Ankara, Türkiye · 2 hours ago`,
+      },
+    ]);
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      sseHub: hub,
+      linkedinAdapter: { searchJobs: searchJobsSpy, applyToJob: vi.fn(), confirmPendingSubmit: vi.fn() },
+      kariyernetAdapter: unusedAdapter(),
+    } as any);
+
+    const res = await request(app).post('/api/scans/jobs').send({
+      platform: 'linkedin',
+      keywords: 'DevOps, Backend Developer',
+      location: 'Ankara',
+    });
+    expect(res.status).toBe(202);
+    await waitFor(() => searchJobsSpy.mock.calls.length === 2 && hub.getSnapshot().activeScan === null);
+
+    expect(searchJobsSpy.mock.calls.map(([params]) => params.keywords)).toEqual(['DevOps', 'Backend Developer']);
+    const saved = db.listOpportunities({});
+    expect(saved).toHaveLength(2);
+    expect(saved.every((o) => o.city === 'Ankara')).toBe(true);
+  });
+
   it('rejects PATCH with an unknown selectedCvId and accepts a valid one', async () => {
     const cv = insertDefaultCv(db, tmpDir);
     const job = upsertJob(db, 'https://www.linkedin.com/jobs/view/66');

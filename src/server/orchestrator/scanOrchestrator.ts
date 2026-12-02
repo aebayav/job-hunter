@@ -7,6 +7,10 @@ import type { TailoredPdfCompiler } from '../cv/tailoredPdfCompiler.js';
 import type { ApplyExecutionResult } from '../browser/adapters/adapterShared.js';
 import { sanitizeAndInspectPosting } from '../security/postingGuard.js';
 import { ingestManualPosting } from './manualJobFetcher.js';
+import { filterJobsByLocation, splitKeywordQueries } from './locationFilter.js';
+
+/** Matches the adapters' own default when the scan form leaves the limit empty. */
+const DEFAULT_JOB_SCAN_LIMIT = 25;
 import type {
   AppSettings,
   CandidateProfile,
@@ -427,11 +431,43 @@ export class ScanOrchestrator {
     let discoveredCount = 0;
     try {
       sseHub.publishStatus({ activeScan: `${platform} iş ilanı taraması` });
-      const jobs = await adapter.searchJobs({
-        keywords: params.keywords,
-        location: params.location,
-        limit: params.limit,
-      });
+      // Virgülle ayrılmış her pozisyon ayrı bir arama: tek uzun sorgu
+      // platformlarda alakasız/konumdan bağımsız sonuç döndürüyordu.
+      const queries = splitKeywordQueries(params.keywords);
+      const totalLimit = params.limit ?? DEFAULT_JOB_SCAN_LIMIT;
+      const perQueryLimit =
+        queries.length <= 1 ? totalLimit : Math.min(totalLimit, Math.max(5, Math.ceil((2 * totalLimit) / queries.length)));
+      const jobs: DiscoveredJob[] = [];
+      const seenUrls = new Set<string>();
+      let droppedByLocation = 0;
+      const queryFailures: string[] = [];
+      for (const query of queries.length > 0 ? queries : [params.keywords]) {
+        if (jobs.length >= totalLimit) break;
+        let found: DiscoveredJob[];
+        try {
+          found = await adapter.searchJobs({ keywords: query, location: params.location, limit: perQueryLimit });
+        } catch (error) {
+          if (queries.length <= 1) throw error;
+          queryFailures.push(`${query}: ${errorMessage(error)}`);
+          continue;
+        }
+        const { kept, droppedCount } = filterJobsByLocation(found, params.location);
+        droppedByLocation += droppedCount;
+        for (const job of kept) {
+          const url = normalizeJobUrl(job.sourceUrl);
+          if (seenUrls.has(url) || jobs.length >= totalLimit) continue;
+          seenUrls.add(url);
+          jobs.push(job);
+        }
+      }
+      if (queryFailures.length === queries.length && queries.length > 0) {
+        throw new Error(queryFailures.join(' | '));
+      }
+      if (droppedByLocation > 0) {
+        sseHub.publishStatus({
+          browserMessage: `${platform}: ${params.location} dışındaki ${droppedByLocation} ilan elendi`,
+        });
+      }
       for (const job of jobs) {
         const sourceUrl = normalizeJobUrl(job.sourceUrl);
         const dedupeKey = `job:${sourceUrl}`;

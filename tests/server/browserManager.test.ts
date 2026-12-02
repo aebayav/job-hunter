@@ -92,6 +92,49 @@ describe('BrowserManager & auth/CAPTCHA wall detection', () => {
     expect(resumed).toBe(true);
   });
 
+  it('fails a pending login wait when the browser window is closed, releasing the lock for queued scans', async () => {
+    // Gerçek durum (tarama #43-45): LinkedIn girişi beklenirken pencere
+    // kapandı, bekleme hiç bitmedi ve sıradaki teknokent taraması saatlerce
+    // hiç başlamadı.
+    let closeCb: (() => void) | undefined;
+    const launcher = vi.fn(async () => ({
+      on: vi.fn((event: string, cb: () => void) => {
+        if (event === 'close') closeCb = cb;
+      }),
+      pages: () => [],
+    }) as any);
+    const hub = new SseHub();
+    const mgr = new BrowserManager({ profileDir: 'data/test', sseHub: hub, launcher });
+
+    const stuckScan = mgr.runExclusive('LinkedIn', async () => {
+      await mgr.waitForUserLogin('LinkedIn oturumu gerekli');
+      return 'should not finish';
+    });
+    let queuedRan = false;
+    const queuedScan = mgr.runExclusive('Teknokent', async () => {
+      queuedRan = true;
+    });
+
+    await vi.waitFor(() => expect(hub.getSnapshot().browserState).toBe('waiting_for_user_login'));
+    closeCb?.();
+
+    await expect(stuckScan).rejects.toThrow('Tarayıcı penceresi kapatıldı');
+    await queuedScan;
+    expect(queuedRan).toBe(true);
+  });
+
+  it('cancels a login wait after the timeout', async () => {
+    const hub = new SseHub();
+    const mgr = new BrowserManager({
+      profileDir: 'data/test',
+      sseHub: hub,
+      launcher: async () => ({ on: vi.fn(), pages: () => [] }) as any,
+      loginWaitTimeoutMs: 20,
+    });
+    await expect(mgr.waitForUserLogin('Kariyer.net oturumu')).rejects.toThrow('dakika içinde tamamlanmadı');
+    expect(hub.getSnapshot().browserState).toBe('idle');
+  });
+
   it('serializes openUrlInTab after an in-flight exclusive browser task', async () => {
     const events: string[] = [];
     let releaseTask!: () => void;
