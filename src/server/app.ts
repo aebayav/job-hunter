@@ -1,17 +1,21 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import multer, { MulterError } from 'multer';
 import { AppDatabase, type OpportunityFilter } from './db/database.js';
 import { CvService, EmptyPdfTextError } from './cv/pdfExtractor.js';
+import { TailoredPdfCompiler } from './cv/tailoredPdfCompiler.js';
 import { SseHub } from './events/sseHub.js';
-import { RateLimitQueue } from './ai/rateLimitQueue.js';
+import { RateLimitQueue, QuotaExhaustedError } from './ai/rateLimitQueue.js';
 import { GeminiService } from './ai/geminiService.js';
 import { SmtpMailer } from './mailer/smtpMailer.js';
 import { BrowserManager } from './browser/browserManager.js';
 import { TeknokentScraper } from './browser/adapters/teknokentScraper.js';
 import { LinkedInAdapter } from './browser/adapters/linkedinAdapter.js';
 import { KariyerNetAdapter } from './browser/adapters/kariyernetAdapter.js';
+import { YouthallAdapter } from './browser/adapters/youthallAdapter.js';
+import { ManualPostingInputError } from './orchestrator/manualJobFetcher.js';
 import {
   ScanOrchestrator,
   OpportunityNotFoundError,
@@ -19,27 +23,23 @@ import {
 } from './orchestrator/scanOrchestrator.js';
 import type { AppSettings, CandidateProfile, Opportunity, OpportunityStatus, OpportunityType } from '../shared/types.js';
 
-/**
- * Injectable application dependencies. Every browser/AI/mailer service has a
- * lazy default, so tests inject only the collaborators they intercept and
- * the production entry point (`src/server/index.ts`) passes just the paths.
- */
 export interface AppDeps {
   db: AppDatabase;
-  /** Directory where uploaded CV PDFs are stored. */
   storageDir?: string;
-  /** Persistent Playwright profile directory. */
+  tailoredCvsDir?: string;
   profileDir?: string;
   sseHub?: SseHub;
-  /** Overrides PDF text extraction (tests inject a fake extractor). */
   pdfTextExtractor?: (buffer: Uint8Array) => Promise<string>;
   rateLimitQueue?: RateLimitQueue;
   geminiService?: GeminiService;
+  tailoredPdfCompiler?: Pick<TailoredPdfCompiler, 'compileAndVerify'>;
   mailer?: SmtpMailer;
   browserManager?: BrowserManager;
   teknokentScraper?: TeknokentScraper;
   linkedinAdapter?: LinkedInAdapter;
   kariyernetAdapter?: KariyerNetAdapter;
+  youthallAdapter?: YouthallAdapter;
+  manualFetchFn?: typeof fetch;
 }
 
 const MAX_CV_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -56,6 +56,10 @@ const PROFILE_FIELDS: (keyof CandidateProfile)[] = [
   'salaryExpectation',
   'experienceSummary',
   'notes',
+  'languages',
+  'militaryStatus',
+  'dealBreakers',
+  'starExamples',
 ];
 
 const SETTING_STRING_KEYS = [
@@ -82,11 +86,12 @@ export function createApp(deps: AppDeps): Express {
   const db = deps.db;
   const sseHub = deps.sseHub ?? new SseHub();
   const storageDir = deps.storageDir ?? path.join('data', 'cvs');
+  const tailoredCvsDir =
+    deps.tailoredCvsDir ??
+    (deps.storageDir ? path.join(deps.storageDir, 'tailored-cvs') : path.join('data', 'tailored-cvs'));
   const profileDir = deps.profileDir ?? path.join('data', 'browser-profile');
   const settings = db.getSettings();
 
-  // Ruling: exactly ONE RateLimitQueue and ONE GeminiService for the whole
-  // app; every Gemini call (evaluation, screening answers) flows through it.
   const rateLimitQueue =
     deps.rateLimitQueue ??
     new RateLimitQueue({
@@ -102,11 +107,13 @@ export function createApp(deps: AppDeps): Express {
   rateLimitQueue.setRpmLimit(settings.rpmLimit);
 
   const geminiService = deps.geminiService ?? new GeminiService(rateLimitQueue);
+  const tailoredPdfCompiler = deps.tailoredPdfCompiler ?? new TailoredPdfCompiler({ outputDir: tailoredCvsDir });
   const mailer = deps.mailer ?? new SmtpMailer(db);
   const browserManager = deps.browserManager ?? new BrowserManager({ profileDir, sseHub });
   const teknokentScraper = deps.teknokentScraper ?? new TeknokentScraper(browserManager);
   const linkedinAdapter = deps.linkedinAdapter ?? new LinkedInAdapter(browserManager, geminiService);
   const kariyernetAdapter = deps.kariyernetAdapter ?? new KariyerNetAdapter(browserManager, geminiService);
+  const youthallAdapter = deps.youthallAdapter ?? new YouthallAdapter({ browserManager });
   const cvService = new CvService(db, storageDir, deps.pdfTextExtractor);
 
   const orchestrator = new ScanOrchestrator({
@@ -117,22 +124,26 @@ export function createApp(deps: AppDeps): Express {
     teknokentScraper,
     linkedinAdapter,
     kariyernetAdapter,
+    youthallAdapter,
+    tailoredPdfCompiler,
+    browserManager,
+    manualFetchFn: deps.manualFetchFn,
   });
   orchestrator.publishCounts();
 
   const app = express();
   app.use(cors());
-  app.use(express.json());
+  app.use(express.json({ limit: '2mb' }));
 
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_CV_UPLOAD_BYTES } });
 
   // --- Live status (SSE) -------------------------------------------------
 
-  app.get('/api/events', (req, res) => {
+  app.get('/api/events', (_req, res) => {
     sseHub.subscribe(res);
   });
 
-  app.get('/api/status', (req, res) => {
+  app.get('/api/status', (_req, res) => {
     res.json(sseHub.getSnapshot());
   });
 
@@ -163,14 +174,14 @@ export function createApp(deps: AppDeps): Express {
     }
   });
 
-  app.post('/api/browser/resume-login', (req, res) => {
+  app.post('/api/browser/resume-login', (_req, res) => {
     browserManager.resumeUserLogin();
     res.json({ ok: true });
   });
 
   // --- CVs ---------------------------------------------------------------
 
-  app.get('/api/cvs', (req, res) => {
+  app.get('/api/cvs', (_req, res) => {
     res.json(db.listCvs());
   });
 
@@ -207,9 +218,9 @@ export function createApp(deps: AppDeps): Express {
     res.status(204).end();
   });
 
-  // --- Candidate profile -------------------------------------------------
+  // --- Candidate profile & /setup bootstrap ------------------------------
 
-  app.get('/api/profile', (req, res) => {
+  app.get('/api/profile', (_req, res) => {
     res.json(db.getProfile());
   });
 
@@ -227,9 +238,17 @@ export function createApp(deps: AppDeps): Express {
     res.json(db.saveProfile(patch));
   });
 
+  app.post('/api/profile/bootstrap-from-cvs', async (_req, res, next) => {
+    try {
+      res.json(await orchestrator.bootstrapCandidateProfile());
+    } catch (error) {
+      next(error);
+    }
+  });
+
   // --- Settings ----------------------------------------------------------
 
-  app.get('/api/settings', (req, res) => {
+  app.get('/api/settings', (_req, res) => {
     res.json(db.getSettings());
   });
 
@@ -273,7 +292,7 @@ export function createApp(deps: AppDeps): Express {
     res.json(saved);
   });
 
-  app.post('/api/settings/test-smtp', async (req, res) => {
+  app.post('/api/settings/test-smtp', async (_req, res) => {
     try {
       await mailer.verifyConnection(db.getSettings());
       res.json({ ok: true });
@@ -318,8 +337,16 @@ export function createApp(deps: AppDeps): Express {
   app.post('/api/scans/jobs', (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const platform = body.platform;
-    if (platform !== 'linkedin' && platform !== 'kariyernet' && platform !== 'both') {
-      res.status(400).json({ error: "platform 'linkedin', 'kariyernet' veya 'both' olmalıdır." });
+    if (
+      platform !== 'linkedin' &&
+      platform !== 'kariyernet' &&
+      platform !== 'youthall' &&
+      platform !== 'both' &&
+      platform !== 'all'
+    ) {
+      res.status(400).json({
+        error: "platform 'linkedin', 'kariyernet', 'youthall', 'both' veya 'all' olmalıdır.",
+      });
       return;
     }
     const keywords = typeof body.keywords === 'string' ? body.keywords.trim() : '';
@@ -375,9 +402,25 @@ export function createApp(deps: AppDeps): Express {
     res.status(202).json([run]);
   });
 
-  // --- Opportunities -----------------------------------------------------
+  // --- Opportunities, Manual /apply, Tailored PDF, Interview & Upskill ---
 
-  app.post('/api/opportunities/retry-unevaluated', (req, res) => {
+  app.post('/api/opportunities/manual-apply', async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const created = await orchestrator.submitManualOpportunity({
+        url: typeof body.url === 'string' ? body.url : undefined,
+        rawText: typeof body.rawText === 'string' ? body.rawText : undefined,
+        title: typeof body.title === 'string' ? body.title : undefined,
+        company: typeof body.company === 'string' ? body.company : undefined,
+        city: typeof body.city === 'string' ? body.city : undefined,
+      });
+      res.status(201).json(created);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/opportunities/retry-unevaluated', (_req, res) => {
     res.json(orchestrator.retryUnevaluated());
   });
 
@@ -388,6 +431,69 @@ export function createApp(deps: AppDeps): Express {
     const rawType = req.query.type as unknown;
     if (typeof rawType === 'string' && rawType.length > 0) filter.type = rawType as OpportunityType;
     res.json(db.listOpportunities(filter));
+  });
+
+  app.get('/api/opportunities/:id/tailored-cv.pdf', (req, res) => {
+    const id = parseId(req.params.id);
+    if (id === null) {
+      res.status(400).json({ error: 'Geçersiz fırsat kimliği.' });
+      return;
+    }
+    const existing = db.getOpportunityById(id);
+    if (!existing || !existing.tailoredCvPath) {
+      res.status(404).json({ error: 'Bu fırsat için üretilmiş terzi işi PDF bulunamadı.' });
+      return;
+    }
+    const allowedRoot = path.resolve(tailoredCvsDir);
+    const resolvedFile = path.resolve(existing.tailoredCvPath);
+    if (!resolvedFile.startsWith(allowedRoot + path.sep)) {
+      res.status(403).json({ error: 'PDF dosya yolu güvenlik sınırları dışında.' });
+      return;
+    }
+    if (!fs.existsSync(resolvedFile)) {
+      res.status(404).json({ error: 'Terzi işi PDF dosyası diskte bulunamadı.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.sendFile(resolvedFile);
+  });
+
+  app.post('/api/opportunities/:id/regenerate-cv', async (req, res, next) => {
+    const id = parseId(req.params.id);
+    if (id === null) {
+      res.status(400).json({ error: 'Geçersiz fırsat kimliği.' });
+      return;
+    }
+    try {
+      res.json(await orchestrator.regenerateTailoredCv(id));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/opportunities/:id/interview-prep', async (req, res, next) => {
+    const id = parseId(req.params.id);
+    if (id === null) {
+      res.status(400).json({ error: 'Geçersiz fırsat kimliği.' });
+      return;
+    }
+    try {
+      res.json(await orchestrator.generateOpportunityInterviewPrep(id));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/upskill/latest', (_req, res) => {
+    res.json(db.getLatestUpskillReport());
+  });
+
+  app.post('/api/upskill/analyze', async (_req, res, next) => {
+    try {
+      res.json(await orchestrator.generateAndSaveUpskillReport());
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.patch('/api/opportunities/:id', (req, res) => {
@@ -402,9 +508,10 @@ export function createApp(deps: AppDeps): Express {
       return;
     }
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const draft: Partial<Pick<Opportunity, 'draftSubject' | 'draftBody' | 'selectedCvId'>> = {};
+    const draft: Partial<Pick<Opportunity, 'draftSubject' | 'draftBody' | 'selectedCvId' | 'useTailoredCv'>> = {};
     if (typeof body.draftSubject === 'string') draft.draftSubject = body.draftSubject;
     if (typeof body.draftBody === 'string') draft.draftBody = body.draftBody;
+    if (typeof body.useTailoredCv === 'boolean') draft.useTailoredCv = body.useTailoredCv;
     if (body.selectedCvId !== undefined) {
       if (body.selectedCvId === null) {
         draft.selectedCvId = null;
@@ -418,7 +525,9 @@ export function createApp(deps: AppDeps): Express {
       }
     }
     if (Object.keys(draft).length === 0) {
-      res.status(400).json({ error: 'Güncellenecek alan yok (draftSubject, draftBody, selectedCvId).' });
+      res
+        .status(400)
+        .json({ error: 'Güncellenecek alan yok (draftSubject, draftBody, selectedCvId, useTailoredCv).' });
       return;
     }
     res.json(db.updateOpportunityDraft(id, draft));
@@ -475,6 +584,10 @@ export function createApp(deps: AppDeps): Express {
       res.status(422).json({ error: error.message });
       return;
     }
+    if (error instanceof ManualPostingInputError) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
     if (error instanceof MulterError) {
       res.status(400).json({ error: `Dosya yüklenemedi: ${error.message}` });
       return;
@@ -485,6 +598,10 @@ export function createApp(deps: AppDeps): Express {
     }
     if (error instanceof OpportunityStateError) {
       res.status(409).json({ error: error.message });
+      return;
+    }
+    if (error instanceof QuotaExhaustedError) {
+      res.status(429).json({ error: 'Gemini API kotası şu an dolu; lütfen biraz bekleyip tekrar deneyin.' });
       return;
     }
     console.error('[api] unhandled error:', error);

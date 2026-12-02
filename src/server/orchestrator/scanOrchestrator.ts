@@ -1,25 +1,26 @@
+import fs from 'node:fs';
 import { AppDatabase, normalizeEmail, normalizeJobUrl } from '../db/database.js';
 import type { SseHub } from '../events/sseHub.js';
 import { QuotaExhaustedError } from '../ai/rateLimitQueue.js';
 import type { GeminiService } from '../ai/geminiService.js';
+import type { TailoredPdfCompiler } from '../cv/tailoredPdfCompiler.js';
 import type { ApplyExecutionResult } from '../browser/adapters/adapterShared.js';
+import { sanitizeAndInspectPosting } from '../security/postingGuard.js';
+import { ingestManualPosting } from './manualJobFetcher.js';
 import type {
   AppSettings,
   CandidateProfile,
   CvRecord,
   DiscoveredCompanyEmail,
   DiscoveredJob,
+  FitBreakdown,
   Opportunity,
   OpportunityType,
   ScanRun,
   TechnoparkSeed,
+  UpskillReport,
 } from '../../shared/types.js';
 
-/**
- * Read-only job platform contract shared by the LinkedIn and Kariyer.net
- * adapters. The HTTP approval gate is the only caller of the two mutating
- * methods (`applyToJob`, `confirmPendingSubmit`).
- */
 export interface JobPlatformAdapter {
   searchJobs(params: { keywords: string; location: string; limit?: number }): Promise<DiscoveredJob[]>;
   applyToJob(params: {
@@ -31,7 +32,6 @@ export interface JobPlatformAdapter {
   confirmPendingSubmit(opportunityId: number): Promise<void>;
 }
 
-/** Teknokent scraper contract used by the orchestrator. */
 export interface CompanyEmailScraper {
   scrapeDirectoryAndWebsites(params: {
     directoryUrls: { name: string; city: string; url: string }[];
@@ -41,7 +41,6 @@ export interface CompanyEmailScraper {
   }): Promise<void>;
 }
 
-/** SMTP mailer contract; sending is reachable only via approveOpportunity. */
 export interface ApprovalMailer {
   verifyConnection(settings: AppSettings): Promise<void>;
   sendOpportunityEmail(params: {
@@ -51,7 +50,6 @@ export interface ApprovalMailer {
   }): Promise<{ messageId: string }>;
 }
 
-/** The opportunity id does not exist (HTTP 404). */
 export class OpportunityNotFoundError extends Error {
   constructor(id: number) {
     super(`Fırsat bulunamadı (id: ${id}).`);
@@ -59,7 +57,6 @@ export class OpportunityNotFoundError extends Error {
   }
 }
 
-/** The opportunity exists but its status does not allow the operation (HTTP 409). */
 export class OpportunityStateError extends Error {
   constructor(message: string) {
     super(message);
@@ -67,7 +64,7 @@ export class OpportunityStateError extends Error {
   }
 }
 
-export type JobPlatform = 'linkedin' | 'kariyernet';
+export type JobPlatform = 'linkedin' | 'kariyernet' | 'youthall';
 
 export interface ScanOrchestratorDeps {
   db: AppDatabase;
@@ -77,29 +74,35 @@ export interface ScanOrchestratorDeps {
   teknokentScraper: CompanyEmailScraper;
   linkedinAdapter: JobPlatformAdapter;
   kariyernetAdapter: JobPlatformAdapter;
+  youthallAdapter?: JobPlatformAdapter;
+  tailoredPdfCompiler?: Pick<TailoredPdfCompiler, 'compileAndVerify'>;
+  browserManager?: { openUrlInTab(url: string): Promise<void> };
+  manualFetchFn?: typeof fetch;
 }
 
 const QUOTA_WARNING_MESSAGE =
   'Gemini günlük kota tükendi. Değerlendirilemeyen keşifler bekletiliyor; ayarları kontrol edip "Değerlendirilmeyenleri yeniden kuyruğa al" ile sürdürebilirsiniz.';
 
+const TAILORING_QUOTA_WARNING =
+  'Gemini kotası terzi işi CV aşamasında doldu; fırsat yüklü ham CV ile Onay Kuyruğu’na alındı. Kota yenilendiğinde "Terzi İşi CV Yenile" ile üretebilirsiniz.';
+
 const EVALUATION_PREREQUISITES_WARNING =
   'Değerlendirme yapılamadı: Lütfen önce en az bir CV yükleyin ve Gemini API anahtarınızı Ayarlar ekranından kaydedin.';
 
-/** HR addresses first, generic addresses as fallback. */
 export function pickBestRecipient(
   emails: { email: string; emailType: 'hr' | 'general' }[],
 ): { email: string; emailType: 'hr' | 'general' } | undefined {
   return [...emails].sort((a, b) => (a.emailType === b.emailType ? 0 : a.emailType === 'hr' ? -1 : 1))[0];
 }
 
-/**
- * Owns the scan → evaluate → approve → execute state machine.
- *
- * Every scraped item is persisted immediately as `'discovered'` and then
- * queued for Gemini evaluation through the single centralized rate-limit
- * queue. Nothing in this class sends an email or submits a job application
- * outside `approveOpportunity` / `confirmPendingSubmit`.
- */
+function slugifyCandidateName(name: string): string {
+  const cleaned = name
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/[^A-Za-z0-9ÇĞİÖŞÜçğıöşü_-]/g, '');
+  return cleaned.length > 0 ? cleaned : 'Aday';
+}
+
 export class ScanOrchestrator {
   private readonly evaluationInFlight = new Set<number>();
   private readonly approvalInFlight = new Set<number>();
@@ -107,18 +110,19 @@ export class ScanOrchestrator {
 
   constructor(private readonly deps: ScanOrchestratorDeps) {}
 
-  /**
-   * Creates a scan run record per platform and starts the browser scan in
-   * the background. Returns the created records immediately.
-   */
   startJobsScan(params: {
-    platform: 'linkedin' | 'kariyernet' | 'both';
+    platform: 'linkedin' | 'kariyernet' | 'youthall' | 'both' | 'all';
     keywords: string;
     location: string;
     limit?: number;
   }): ScanRun[] {
     const platforms: JobPlatform[] =
-      params.platform === 'both' ? ['linkedin', 'kariyernet'] : [params.platform];
+      params.platform === 'all'
+        ? ['linkedin', 'kariyernet', 'youthall']
+        : params.platform === 'both'
+          ? ['linkedin', 'kariyernet']
+          : [params.platform];
+
     return platforms.map((platform) => {
       const run = this.deps.db.createScanRun({
         kind: platform,
@@ -140,7 +144,6 @@ export class ScanOrchestrator {
     return run;
   }
 
-  /** Re-queues every `'discovered'` opportunity (e.g. after quota exhaustion). */
   retryUnevaluated(): { requeued: number } {
     this.deps.sseHub.publishStatus({ quotaWarning: null });
     const items = this.deps.db.listOpportunities({ status: 'discovered' });
@@ -151,14 +154,151 @@ export class ScanOrchestrator {
     return { requeued };
   }
 
-  /**
-   * The only path that sends an email (teknokent) or drives a job
-   * application (LinkedIn / Kariyer.net). The row is claimed as
-   * `'approved_executing'` before any await and guarded by an in-flight set,
-   * so two concurrent approvals can never double-send or double-apply.
-   * Execution failures transition the opportunity to `'failed'` with
-   * `errorMessage` and are reported through the returned record, not thrown.
-   */
+  async submitManualOpportunity(input: {
+    url?: string;
+    rawText?: string;
+    title?: string;
+    company?: string;
+    city?: string;
+  }): Promise<Opportunity> {
+    const { db } = this.deps;
+    const ingested = await ingestManualPosting(input, this.deps.manualFetchFn);
+    const dedupeKey = `job:${ingested.sourceUrl}`;
+    if (db.isTargetBlocked(dedupeKey)) {
+      throw new OpportunityStateError('Bu ilana daha önce başvuruldu veya reddedildi.');
+    }
+
+    const { record } = db.upsertDiscoveredOpportunity({
+      type: 'manual_job',
+      dedupeKey,
+      title: ingested.title,
+      company: ingested.company,
+      city: ingested.city,
+      sourceUrl: ingested.sourceUrl,
+      applyMode: 'external',
+      rawDescription: ingested.cleanedText,
+      recipientEmail: null,
+      emailType: null,
+      guardWarnings: ingested.guardWarnings,
+    });
+
+    if (record.status === 'discovered' && !this.evaluationInFlight.has(record.id)) {
+      this.evaluationInFlight.add(record.id);
+      try {
+        await this.evaluateAndStore(record.id);
+      } finally {
+        this.evaluationInFlight.delete(record.id);
+      }
+    }
+
+    return db.getOpportunityById(record.id)!;
+  }
+
+  async regenerateTailoredCv(id: number): Promise<Opportunity> {
+    const { db, geminiService } = this.deps;
+    const opportunity = db.getOpportunityById(id);
+    if (!opportunity) throw new OpportunityNotFoundError(id);
+    if (opportunity.status === 'completed' || opportunity.status === 'rejected') {
+      throw new OpportunityStateError('Tamamlanmış veya reddedilmiş kayıtlar için CV yenilenemez.');
+    }
+
+    const cvs = db.listCvs();
+    const settings = db.getSettings();
+    if (cvs.length === 0 || settings.geminiApiKey.trim().length === 0) {
+      throw new OpportunityStateError(EVALUATION_PREREQUISITES_WARNING);
+    }
+    if (typeof (geminiService as Partial<GeminiService>).draftTailoredApplication !== 'function' || !this.deps.tailoredPdfCompiler) {
+      throw new OpportunityStateError('Terzi işi CV derleyici bu yapılandırmada etkin değil.');
+    }
+
+    const profile = db.getProfile();
+    const baseCv = this.resolveRawCv(opportunity);
+    const breakdown: FitBreakdown = opportunity.fitBreakdown ?? {
+      technicalSkills: opportunity.score ?? 75,
+      experienceMatch: opportunity.score ?? 75,
+      workModeLocation: opportunity.score ?? 75,
+      languageGateScore: 100,
+      trMarketFit: opportunity.score ?? 75,
+      detectedLanguage: 'tr',
+      languageGateStatus: 'pass',
+      languageGateNote: '',
+      dealBreakerTriggered: false,
+      dealBreakerReason: null,
+    };
+
+    await this.runTailoringPipeline(opportunity.id, {
+      opportunity,
+      selectedCv: baseCv,
+      allCvs: cvs,
+      profile,
+      settings,
+      fitBreakdown: breakdown,
+      honestGaps: opportunity.atsReport?.honestGaps ?? [],
+      throwOnError: true,
+    });
+
+    return db.getOpportunityById(id)!;
+  }
+
+  async bootstrapCandidateProfile(): Promise<CandidateProfile> {
+    const { db, geminiService } = this.deps;
+    const cvs = db.listCvs();
+    const settings = db.getSettings();
+    if (cvs.length === 0 || settings.geminiApiKey.trim().length === 0) {
+      throw new OpportunityStateError(EVALUATION_PREREQUISITES_WARNING);
+    }
+    const merged = await geminiService.bootstrapProfileFromCvs({
+      cvs,
+      currentProfile: db.getProfile(),
+      settings,
+    });
+    return db.saveProfile(merged);
+  }
+
+  async generateOpportunityInterviewPrep(id: number): Promise<Opportunity> {
+    const { db, geminiService } = this.deps;
+    const opportunity = db.getOpportunityById(id);
+    if (!opportunity) throw new OpportunityNotFoundError(id);
+    const settings = db.getSettings();
+    if (settings.geminiApiKey.trim().length === 0) {
+      throw new OpportunityStateError('Mülakat hazırlığı için önce Gemini API anahtarınızı kaydedin.');
+    }
+    const profile = db.getProfile();
+    const cvText = opportunity.tailoredCvData
+      ? JSON.stringify(opportunity.tailoredCvData)
+      : (db.listCvs()[0]?.extractedText ?? profile.experienceSummary);
+
+    const pack = await geminiService.generateInterviewPrep({
+      opportunity,
+      cvText,
+      profile,
+      settings,
+    });
+    return db.saveOpportunityInterviewPrep(id, pack);
+  }
+
+  async generateAndSaveUpskillReport(): Promise<UpskillReport> {
+    const { db, geminiService } = this.deps;
+    const settings = db.getSettings();
+    if (settings.geminiApiKey.trim().length === 0) {
+      throw new OpportunityStateError('Beceri açığı analizi için önce Gemini API anahtarınızı kaydedin.');
+    }
+    const opportunities = db
+      .listOpportunities()
+      .filter((o) => o.status !== 'discovered' && o.type !== 'teknokent_email');
+    const sourceList = opportunities.length > 0 ? opportunities : db.listOpportunities();
+    if (sourceList.length === 0) {
+      throw new OpportunityStateError('Analiz edilecek değerlendirilmiş ilan bulunamadı; önce ilan taraması yapın.');
+    }
+    const generated = await geminiService.generateUpskillReport({
+      opportunities: sourceList,
+      profile: db.getProfile(),
+      cvs: db.listCvs(),
+      settings,
+    });
+    return db.saveUpskillReport(generated);
+  }
+
   async approveOpportunity(id: number): Promise<Opportunity> {
     const { db } = this.deps;
     if (this.approvalInFlight.has(id)) {
@@ -176,16 +316,18 @@ export class ScanOrchestrator {
     try {
       const settings = db.getSettings();
       const profile = db.getProfile();
-      const cv = this.resolveCv(opportunity);
+      const cv = this.resolveCv(opportunity, profile);
 
-      // Claim the row before the first await: requests arriving while the
-      // mailer/adapter runs now fail the status check above with a 409
-      // instead of slipping through as a second, duplicate execution.
       db.setOpportunityStatus(id, 'approved_executing', { errorMessage: '' });
 
       try {
         if (opportunity.type === 'teknokent_email') {
           await this.deps.mailer.sendOpportunityEmail({ opportunity, cv, settings });
+          db.setOpportunityStatus(id, 'completed', { errorMessage: '' });
+        } else if (opportunity.type === 'manual_job') {
+          if (opportunity.sourceUrl.startsWith('http') && this.deps.browserManager) {
+            await this.deps.browserManager.openUrlInTab(opportunity.sourceUrl);
+          }
           db.setOpportunityStatus(id, 'completed', { errorMessage: '' });
         } else {
           const result = await this.adapterFor(opportunity.type).applyToJob({ opportunity, cv, profile, settings });
@@ -209,7 +351,6 @@ export class ScanOrchestrator {
     }
   }
 
-  /** Final submit for an application paused on employer screening questions. */
   async confirmPendingSubmit(id: number): Promise<Opportunity> {
     const { db } = this.deps;
     const opportunity = db.getOpportunityById(id);
@@ -226,7 +367,6 @@ export class ScanOrchestrator {
     return db.getOpportunityById(id)!;
   }
 
-  /** Blocks the target from any future discovery; terminal once set. */
   rejectOpportunity(id: number): Opportunity {
     const { db } = this.deps;
     const opportunity = db.getOpportunityById(id);
@@ -241,7 +381,6 @@ export class ScanOrchestrator {
     return db.getOpportunityById(id)!;
   }
 
-  /** Refreshes the approval/form-review counters in the SSE snapshot. */
   publishCounts(): void {
     const { db, sseHub } = this.deps;
     sseHub.publishStatus({
@@ -256,7 +395,25 @@ export class ScanOrchestrator {
     params: { keywords: string; location: string; limit?: number },
   ): Promise<void> {
     const { db, sseHub } = this.deps;
-    const adapter = platform === 'linkedin' ? this.deps.linkedinAdapter : this.deps.kariyernetAdapter;
+    const adapter =
+      platform === 'linkedin'
+        ? this.deps.linkedinAdapter
+        : platform === 'kariyernet'
+          ? this.deps.kariyernetAdapter
+          : this.deps.youthallAdapter;
+
+    if (!adapter) {
+      db.updateScanRun(scanRunId, { status: 'failed', errorMessage: `${platform} adaptörü yapılandırılmadı.` });
+      return;
+    }
+
+    const oppType: OpportunityType =
+      platform === 'linkedin'
+        ? 'job_linkedin'
+        : platform === 'kariyernet'
+          ? 'job_kariyernet'
+          : 'job_youthall';
+
     let discoveredCount = 0;
     try {
       sseHub.publishStatus({ activeScan: `${platform} iş ilanı taraması` });
@@ -269,17 +426,19 @@ export class ScanOrchestrator {
         const sourceUrl = normalizeJobUrl(job.sourceUrl);
         const dedupeKey = `job:${sourceUrl}`;
         if (db.isTargetBlocked(dedupeKey)) continue;
+        const guard = sanitizeAndInspectPosting(job.rawDescription);
         const { inserted, record } = db.upsertDiscoveredOpportunity({
-          type: platform === 'linkedin' ? 'job_linkedin' : 'job_kariyernet',
+          type: oppType,
           dedupeKey,
           title: job.title,
           company: job.company,
           city: job.city,
           sourceUrl,
           applyMode: job.applyMode,
-          rawDescription: job.rawDescription,
+          rawDescription: guard.cleanedText || job.rawDescription,
           recipientEmail: null,
           emailType: null,
+          guardWarnings: guard.warnings,
         });
         if (!inserted) continue;
         discoveredCount += 1;
@@ -298,12 +457,6 @@ export class ScanOrchestrator {
     }
   }
 
-  /**
-   * Scrapes one technopark directory per `scrapeDirectoryAndWebsites` call so a
-   * single failing directory never aborts the whole run: each call gets its
-   * own try/catch, the failure is collected and reported over SSE, and the
-   * remaining directories continue.
-   */
   private async runTeknokentScan(
     scanRunId: number,
     params: { city: string; technoparkIds?: number[]; keywords?: string[]; maxCompanies?: number },
@@ -374,7 +527,6 @@ export class ScanOrchestrator {
     }
   }
 
-  /** Persists a scraped company as `'discovered'` with its best recipient. */
   private async saveCompanyEmail(item: DiscoveredCompanyEmail, scanRunId: number): Promise<boolean> {
     const { db } = this.deps;
     const best = pickBestRecipient(item.emails);
@@ -383,6 +535,7 @@ export class ScanOrchestrator {
     const dedupeKey = `email:${recipientEmail}`;
     if (db.isTargetBlocked(dedupeKey)) return false;
 
+    const guard = sanitizeAndInspectPosting(item.rawDescription);
     const { inserted, record } = db.upsertDiscoveredOpportunity({
       type: 'teknokent_email',
       dedupeKey,
@@ -391,20 +544,16 @@ export class ScanOrchestrator {
       city: item.city,
       sourceUrl: item.websiteUrl,
       applyMode: 'email',
-      rawDescription: item.rawDescription,
+      rawDescription: guard.cleanedText || item.rawDescription,
       recipientEmail,
       emailType: best.emailType,
+      guardWarnings: guard.warnings,
     });
     if (!inserted) return false;
     this.evaluateLater(record, scanRunId);
     return true;
   }
 
-  /**
-   * Queues an evaluation without waiting for it. Returns false (and does not
-   * queue) while the quota is known-exhausted or the item is already being
-   * evaluated; the item stays `'discovered'` either way.
-   */
   private evaluateLater(opportunity: Opportunity, scanRunId?: number): boolean {
     if (this.evaluationInFlight.has(opportunity.id)) return false;
     if (this.deps.sseHub.getSnapshot().quotaWarning) return false;
@@ -428,41 +577,161 @@ export class ScanOrchestrator {
     const cvs = db.listCvs();
     const settings = db.getSettings();
     if (cvs.length === 0 || settings.geminiApiKey.trim().length === 0) {
-      // Without a CV and a saved key nothing can be evaluated; the item stays
-      // 'discovered' (retryable) and the user is told exactly what is missing
-      // instead of the queue silently freezing on "Değerlendiriliyor".
       sseHub.publishStatus({ quotaWarning: EVALUATION_PREREQUISITES_WARNING });
       return;
     }
 
     try {
       const profile = db.getProfile();
-      const result = await geminiService.evaluateOpportunity({ opportunity: current, cvs, profile, settings });
-      db.updateOpportunityEvaluation(current.id, {
+      const guard = sanitizeAndInspectPosting(current.rawDescription);
+      const mergedWarnings = [...new Set([...current.guardWarnings, ...guard.warnings])];
+      const sanitizedOpp: Opportunity = {
+        ...current,
+        rawDescription: guard.cleanedText || current.rawDescription,
+        guardWarnings: mergedWarnings,
+      };
+
+      const result = await geminiService.evaluateOpportunity({
+        opportunity: sanitizedOpp,
+        cvs,
+        profile,
+        settings,
+      });
+
+      const fb = result.fitBreakdown ?? null;
+      const blockedByGate = fb?.dealBreakerTriggered === true || fb?.languageGateStatus === 'fail';
+      const passesThreshold = !blockedByGate && result.score >= settings.minScoreThreshold;
+
+      const evaluated = db.updateOpportunityEvaluation(current.id, {
         score: result.score,
         reasoning: result.reasoning,
         selectedCvId: result.selectedCvId,
         draftSubject: result.draftSubject,
         draftBody: result.draftBody,
-        status: result.score >= settings.minScoreThreshold ? 'pending_approval' : 'below_threshold',
+        fitBreakdown: fb,
+        guardWarnings: mergedWarnings,
+        status: passesThreshold ? 'pending_approval' : 'below_threshold',
       });
+
+      if (
+        passesThreshold &&
+        typeof (geminiService as Partial<GeminiService>).draftTailoredApplication === 'function' &&
+        typeof (geminiService as Partial<GeminiService>).reviewTailoredApplication === 'function' &&
+        this.deps.tailoredPdfCompiler
+      ) {
+        const selectedCv = db.getCvById(result.selectedCvId) ?? cvs.find((c) => c.isDefault) ?? cvs[0];
+        await this.runTailoringPipeline(current.id, {
+          opportunity: evaluated,
+          selectedCv,
+          allCvs: cvs,
+          profile,
+          settings,
+          fitBreakdown: fb ?? {
+            technicalSkills: result.score,
+            experienceMatch: result.score,
+            workModeLocation: result.score,
+            languageGateScore: 100,
+            trMarketFit: result.score,
+            detectedLanguage: 'tr',
+            languageGateStatus: 'pass',
+            languageGateNote: '',
+            dealBreakerTriggered: false,
+            dealBreakerReason: null,
+          },
+          honestGaps: result.honestGaps ?? [],
+          throwOnError: false,
+        });
+      } else if (sseHub.getSnapshot().quotaWarning) {
+        sseHub.publishStatus({ quotaWarning: null });
+      }
+
       if (scanRunId !== undefined) this.bumpProcessed(scanRunId);
-      if (sseHub.getSnapshot().quotaWarning) sseHub.publishStatus({ quotaWarning: null });
     } catch (error) {
       if (error instanceof QuotaExhaustedError) {
-        // Ruling: leave the item as 'discovered' and drive the warning from
-        // the caught error (queue stats can read stale after exhaustion).
         sseHub.publishStatus({ quotaWarning: QUOTA_WARNING_MESSAGE });
         return;
       }
       const message = errorMessage(error);
       const summary = `Gemini değerlendirme hatası: ${message}`;
       sseHub.publishStatus({ quotaWarning: summary });
-      // Keep the item 'discovered' (retryable) but persist why it stalled so
-      // the approval UI can show the reason instead of a silent freeze.
       db.setOpportunityStatus(opportunityId, 'discovered', { errorMessage: summary });
     } finally {
       this.publishCounts();
+    }
+  }
+
+  private async runTailoringPipeline(
+    opportunityId: number,
+    params: {
+      opportunity: Opportunity;
+      selectedCv: CvRecord;
+      allCvs: CvRecord[];
+      profile: CandidateProfile;
+      settings: AppSettings;
+      fitBreakdown: FitBreakdown;
+      honestGaps: string[];
+      throwOnError: boolean;
+    },
+  ): Promise<void> {
+    const { db, sseHub, geminiService, tailoredPdfCompiler } = this.deps;
+    db.saveOpportunityTailoring(opportunityId, { tailoringStatus: 'generating' });
+
+    try {
+      const drafted = await geminiService.draftTailoredApplication({
+        opportunity: params.opportunity,
+        selectedCv: params.selectedCv,
+        allCvs: params.allCvs,
+        profile: params.profile,
+        fitBreakdown: params.fitBreakdown,
+        honestGaps: params.honestGaps,
+        settings: params.settings,
+      });
+
+      const reviewed = await geminiService.reviewTailoredApplication({
+        opportunity: params.opportunity,
+        sourceCvText: params.selectedCv.extractedText,
+        profile: params.profile,
+        draftedCv: drafted.tailoredCvData,
+        draftSubject: drafted.draftSubject,
+        draftBody: drafted.draftBody,
+        settings: params.settings,
+      });
+
+      const compiled = await tailoredPdfCompiler!.compileAndVerify({
+        opportunityId,
+        cvData: reviewed.tailoredCvData,
+        profile: params.profile,
+        postingText: params.opportunity.rawDescription,
+        honestGaps: params.honestGaps,
+      });
+
+      db.saveOpportunityTailoring(opportunityId, {
+        tailoringStatus: 'ready',
+        tailoredCvData: reviewed.tailoredCvData,
+        tailoredCvPath: compiled.pdfPath,
+        useTailoredCv: true,
+        reviewerNotes: reviewed.reviewerNotes,
+        atsReport: compiled.atsReport,
+        draftSubject: reviewed.draftSubject,
+        draftBody: reviewed.draftBody,
+      });
+      if (sseHub.getSnapshot().quotaWarning) sseHub.publishStatus({ quotaWarning: null });
+    } catch (error) {
+      if (error instanceof QuotaExhaustedError) {
+        db.saveOpportunityTailoring(opportunityId, {
+          tailoringStatus: 'quota_skipped',
+          useTailoredCv: false,
+        });
+        sseHub.publishStatus({ quotaWarning: TAILORING_QUOTA_WARNING });
+        if (params.throwOnError) throw error;
+        return;
+      }
+      db.saveOpportunityTailoring(opportunityId, {
+        tailoringStatus: 'failed',
+        useTailoredCv: false,
+        reviewerNotes: `Terzi işi CV üretilemedi: ${errorMessage(error)}`,
+      });
+      if (params.throwOnError) throw error;
     }
   }
 
@@ -472,8 +741,7 @@ export class ScanOrchestrator {
     this.deps.db.updateScanRun(scanRunId, { processedCount: next });
   }
 
-  /** The Gemini-selected CV, else the default, else the first uploaded CV. */
-  private resolveCv(opportunity: Opportunity): CvRecord {
+  private resolveRawCv(opportunity: Opportunity): CvRecord {
     const { db } = this.deps;
     if (opportunity.selectedCvId !== null) {
       const selected = db.getCvById(opportunity.selectedCvId);
@@ -485,9 +753,25 @@ export class ScanOrchestrator {
     return fallback;
   }
 
+  private resolveCv(opportunity: Opportunity, profile: CandidateProfile): CvRecord {
+    const baseCv = this.resolveRawCv(opportunity);
+    if (opportunity.useTailoredCv && opportunity.tailoredCvPath && fs.existsSync(opportunity.tailoredCvPath)) {
+      return {
+        ...baseCv,
+        filePath: opportunity.tailoredCvPath,
+        originalName: `${slugifyCandidateName(profile.fullName)}_CV.pdf`,
+        extractedText: opportunity.tailoredCvData
+          ? JSON.stringify(opportunity.tailoredCvData)
+          : baseCv.extractedText,
+      };
+    }
+    return baseCv;
+  }
+
   private adapterFor(type: OpportunityType): JobPlatformAdapter {
     if (type === 'job_linkedin') return this.deps.linkedinAdapter;
     if (type === 'job_kariyernet') return this.deps.kariyernetAdapter;
+    if (type === 'job_youthall' && this.deps.youthallAdapter) return this.deps.youthallAdapter;
     throw new OpportunityStateError(`'${type}' tipi fırsat için platform başvurusu yapılamaz.`);
   }
 }

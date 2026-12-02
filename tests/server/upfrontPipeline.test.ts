@@ -1,0 +1,259 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import request from 'supertest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { AppDatabase } from '../../src/server/db/database.js';
+import { QuotaExhaustedError } from '../../src/server/ai/rateLimitQueue.js';
+import { createApp } from '../../src/server/app.js';
+
+describe('Upfront tailoring pipeline & quota/deal-breaker guards', () => {
+  let db: AppDatabase;
+  let tmpDir: string;
+  let rawPdfPath: string;
+
+  beforeEach(() => {
+    db = new AppDatabase(':memory:');
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-pipe-'));
+    rawPdfPath = path.join(tmpDir, 'raw.pdf');
+    fs.writeFileSync(rawPdfPath, '%PDF-1.4 raw');
+    db.insertCv({
+      label: 'Ana CV',
+      originalName: 'raw.pdf',
+      filePath: rawPdfPath,
+      extractedText: 'Go ve TypeScript uzmanı',
+      isDefault: true,
+    });
+    db.saveSettings({ geminiApiKey: 'test-key', minScoreThreshold: 60 });
+    db.saveProfile({ fullName: 'Deniz Kaya', email: 'deniz@example.com' });
+  });
+
+  afterEach(() => {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('skips Drafter/Reviewer/PDF when dealBreakerTriggered is true or languageGateStatus is fail even if score is high', async () => {
+    const draftSpy = vi.fn();
+    const geminiService = {
+      evaluateOpportunity: vi
+        .fn()
+        .mockResolvedValueOnce({
+          score: 88,
+          reasoning: 'Teknik uyum yüksek ama tam zamanlı ofis şartı var.',
+          selectedCvId: 1,
+          draftSubject: 'Konu',
+          draftBody: 'Gövde',
+          honestGaps: [],
+          fitBreakdown: {
+            technicalSkills: 90,
+            experienceMatch: 88,
+            workModeLocation: 20,
+            languageGateScore: 90,
+            trMarketFit: 30,
+            detectedLanguage: 'tr',
+            languageGateStatus: 'pass',
+            languageGateNote: '',
+            dealBreakerTriggered: true,
+            dealBreakerReason: '5 gün ofis zorunlu',
+          },
+        })
+        .mockResolvedValueOnce({
+          score: 84,
+          reasoning: 'Akıcı Almanca şartı var.',
+          selectedCvId: 1,
+          draftSubject: 'Konu',
+          draftBody: 'Gövde',
+          honestGaps: [],
+          fitBreakdown: {
+            technicalSkills: 90,
+            experienceMatch: 85,
+            workModeLocation: 85,
+            languageGateScore: 0,
+            trMarketFit: 80,
+            detectedLanguage: 'en',
+            languageGateStatus: 'fail',
+            languageGateNote: 'Almanca beyan edilmedi',
+            dealBreakerTriggered: false,
+            dealBreakerReason: null,
+          },
+        }),
+      draftTailoredApplication: draftSpy,
+    };
+    const app = createApp({ db, storageDir: tmpDir, geminiService } as any);
+
+    const res1 = await request(app).post('/api/opportunities/manual-apply').send({
+      title: 'Backend Dev',
+      company: 'Ofis A.Ş.',
+      rawText: 'Go developer, 5 gün ofis zorunlu çalışma modeli.',
+    });
+    expect(res1.status).toBe(201);
+    expect(res1.body.status).toBe('below_threshold');
+
+    const res2 = await request(app).post('/api/opportunities/manual-apply').send({
+      title: 'Backend Dev DE',
+      company: 'Berlin GmbH',
+      rawText: 'Go developer, fluent German C1 mandatory.',
+    });
+    expect(res2.status).toBe(201);
+    expect(res2.body.status).toBe('below_threshold');
+    expect(draftSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back to pending_approval with quota_skipped and raw CV if Drafter hits QuotaExhaustedError, regenerates tailored PDF, serves it safely, and falls back to raw CV if tailored PDF is missing on approve', async () => {
+    const tailoredPdf = path.join(tmpDir, 'tailored-cvs', 'opp-1-cv.pdf');
+    fs.mkdirSync(path.dirname(tailoredPdf), { recursive: true });
+    fs.writeFileSync(tailoredPdf, '%PDF-1.4 tailored');
+
+    let failQuota = true;
+    const geminiService = {
+      evaluateOpportunity: vi.fn().mockResolvedValue({
+        score: 85,
+        reasoning: 'Uyumlu',
+        selectedCvId: 1,
+        draftSubject: 'İlk Konu',
+        draftBody: 'İlk Gövde',
+        honestGaps: ['Rust'],
+        fitBreakdown: {
+          technicalSkills: 85,
+          experienceMatch: 85,
+          workModeLocation: 85,
+          languageGateScore: 85,
+          trMarketFit: 85,
+          detectedLanguage: 'tr',
+          languageGateStatus: 'pass',
+          languageGateNote: '',
+          dealBreakerTriggered: false,
+          dealBreakerReason: null,
+        },
+      }),
+      draftTailoredApplication: vi.fn(async () => {
+        if (failQuota) throw new QuotaExhaustedError('429 daily limit');
+        return {
+          tailoredCvData: { language: 'tr', fullName: 'Deniz Kaya' },
+          draftSubject: 'Terzi Konu',
+          draftBody: 'Terzi Gövde',
+        };
+      }),
+      reviewTailoredApplication: vi.fn().mockResolvedValue({
+        tailoredCvData: { language: 'tr', fullName: 'Deniz Kaya' },
+        draftSubject: 'Revize Konu',
+        draftBody: 'Revize Gövde',
+        reviewerNotes: 'Onaylandı',
+      }),
+      bootstrapProfileFromCvs: vi.fn().mockResolvedValue({
+        ...db.getProfile(),
+        languages: 'Türkçe (Anadil), İngilizce (C1)',
+      }),
+      generateInterviewPrep: vi.fn().mockResolvedValue({
+        language: 'tr',
+        companyBrief: 'SimSoft özet',
+        likelyQuestions: [{ question: 'Go deneyiminiz?', whyAsked: 'Backend', starAnswer: 'STAR' }],
+        gapBridges: [{ gap: 'Rust', honestBridge: 'Go deneyimimle hızlı öğrenirim' }],
+        questionsToAsk: ['Ekip yapısı nasıl?'],
+        createdAt: '2026-12-02T00:00:00.000Z',
+      }),
+      generateUpskillReport: vi.fn().mockResolvedValue({
+        analyzedCount: 1,
+        topGaps: [{ skill: 'Rust', frequency: 1, priority: 'medium', studyPlan: 'Rustlings egzersizleri' }],
+        summaryAdvice: 'Sistem programlama pratikleri ekleyin.',
+      }),
+    };
+    const tailoredPdfCompiler = {
+      compileAndVerify: vi.fn().mockResolvedValue({
+        pdfPath: tailoredPdf,
+        atsReport: { coveragePercent: 90, matchedKeywords: ['go'], honestGaps: ['Rust'], contactLayerOk: true, pageCount: 1 },
+      }),
+    };
+    const openTabSpy = vi.fn().mockResolvedValue(undefined);
+
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      geminiService,
+      tailoredPdfCompiler,
+      browserManager: { openUrlInTab: openTabSpy, ensureContext: vi.fn(), resumeUserLogin: vi.fn() },
+    } as any);
+
+    const created = await request(app).post('/api/opportunities/manual-apply').send({
+      title: 'Backend',
+      company: 'SimSoft',
+      rawText: 'Go developer arıyoruz, mikroservis mimarisi deneyimi.',
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.status).toBe('pending_approval');
+    expect(created.body.tailoringStatus).toBe('quota_skipped');
+    expect(created.body.useTailoredCv).toBe(false);
+
+    // Quota recovers -> regenerate CV
+    failQuota = false;
+    const regen = await request(app).post(`/api/opportunities/${created.body.id}/regenerate-cv`).send({});
+    expect(regen.status).toBe(200);
+    expect(regen.body.tailoringStatus).toBe('ready');
+    expect(regen.body.useTailoredCv).toBe(true);
+    expect(regen.body.draftSubject).toBe('Revize Konu');
+
+    // Serve PDF safely
+    const pdfRes = await request(app).get(`/api/opportunities/${created.body.id}/tailored-cv.pdf`);
+    expect(pdfRes.status).toBe(200);
+
+    // Reject path outside tailored-cvs directory
+    db.saveOpportunityTailoring(created.body.id, {
+      tailoringStatus: 'ready',
+      tailoredCvPath: rawPdfPath, // outside tailored-cvs subdir!
+    });
+    const traversalRes = await request(app).get(`/api/opportunities/${created.body.id}/tailored-cv.pdf`);
+    expect(traversalRes.status).toBe(403);
+
+    // Restore valid path, then delete tailored file on disk to test fallback to raw CV during email approval
+    const sendEmailSpy = vi.fn().mockResolvedValue({ messageId: '<1>' });
+    const appWithMailer = createApp({
+      db,
+      storageDir: tmpDir,
+      geminiService,
+      tailoredPdfCompiler,
+      mailer: { sendOpportunityEmail: sendEmailSpy, verifyConnection: vi.fn() },
+    } as any);
+    const emailOpp = db.upsertDiscoveredOpportunity({
+      type: 'teknokent_email',
+      dedupeKey: 'email:ik@simsoft.com.tr',
+      title: 'SimSoft',
+      company: 'SimSoft',
+      city: 'Ankara',
+      sourceUrl: 'https://simsoft.com.tr',
+      applyMode: 'email',
+      rawDescription: 'Go',
+      recipientEmail: 'ik@simsoft.com.tr',
+      emailType: 'hr',
+    }).record;
+    db.updateOpportunityEvaluation(emailOpp.id, {
+      score: 90,
+      reasoning: 'Uyumlu',
+      selectedCvId: 1,
+      draftSubject: 'Konu',
+      draftBody: 'Gövde',
+      status: 'pending_approval',
+    });
+    db.saveOpportunityTailoring(emailOpp.id, {
+      tailoringStatus: 'ready',
+      tailoredCvPath: path.join(tmpDir, 'tailored-cvs', 'missing.pdf'),
+      useTailoredCv: true,
+    });
+    const approvedEmail = await request(appWithMailer).post(`/api/opportunities/${emailOpp.id}/approve`).send({});
+    expect(approvedEmail.body.status).toBe('completed');
+    expect(sendEmailSpy.mock.calls[0][0].cv.filePath).toBe(rawPdfPath);
+
+    // Coach & setup routes
+    const bootRes = await request(app).post('/api/profile/bootstrap-from-cvs').send({});
+    expect(bootRes.status).toBe(200);
+    expect(bootRes.body.languages).toContain('İngilizce');
+
+    const prepRes = await request(app).post(`/api/opportunities/${created.body.id}/interview-prep`).send({});
+    expect(prepRes.status).toBe(200);
+    expect(prepRes.body.interviewPrep.companyBrief).toBe('SimSoft özet');
+
+    const upskillRes = await request(app).post('/api/upskill/analyze').send({});
+    expect(upskillRes.status).toBe(200);
+    expect(upskillRes.body.topGaps[0].skill).toBe('Rust');
+  });
+});
