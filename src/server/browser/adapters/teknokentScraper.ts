@@ -99,18 +99,18 @@ export async function extractDirectoryCompanyLinks(
   directoryUrl: string,
 ): Promise<DirectoryCompanyLink[]> {
   return page.evaluate(
-    (url: string, patterns: { socialMediaSource: string; nonPageAssetSource: string }) => {
+    (args: { directoryUrl: string; socialMediaSource: string; nonPageAssetSource: string }) => {
       let directoryHost = '';
       try {
-        directoryHost = new URL(url).hostname.replace(/^www\./i, '').toLowerCase();
+        directoryHost = new URL(args.directoryUrl).hostname.replace(/^www\./i, '').toLowerCase();
       } catch {
         return [];
       }
 
-      // Tarayıcı bağlamında Node tarafı sabitleri görünmez: desenler argüman olarak
-      // .source metniyle taşınır ve burada yeniden RegExp'e dönüştürülür.
-      const socialMediaPattern = new RegExp(patterns.socialMediaSource, 'i');
-      const nonPageAssetPattern = new RegExp(patterns.nonPageAssetSource, 'i');
+      // Tarayıcı bağlamında Node tarafı sabitleri görünmez: desenler argüman
+      // olarak .source metniyle taşınır ve burada RegExp'e dönüştürülür.
+      const socialMediaPattern = new RegExp(args.socialMediaSource, 'i');
+      const nonPageAssetPattern = new RegExp(args.nonPageAssetSource, 'i');
 
       const companies: { name: string; url: string; contextText: string }[] = [];
       const seenHosts = new Set<string>();
@@ -147,7 +147,11 @@ export async function extractDirectoryCompanyLinks(
       });
     }
     return companies;
-  }, directoryUrl, { socialMediaSource: SOCIAL_MEDIA_HOST_PATTERN.source, nonPageAssetSource: NON_PAGE_ASSET_PATTERN.source });
+  }, {
+    directoryUrl,
+    socialMediaSource: SOCIAL_MEDIA_HOST_PATTERN.source,
+    nonPageAssetSource: NON_PAGE_ASSET_PATTERN.source,
+  });
 }
 
 async function collectPageEmails(page: Page, emails: Map<string, ClassifiedEmail>): Promise<void> {
