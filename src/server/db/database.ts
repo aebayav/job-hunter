@@ -2,9 +2,12 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AppSettings,
   ApplyMode,
+  AtsReport,
   CandidateProfile,
   CvRecord,
   EmailType,
+  FitBreakdown,
+  InterviewPrepPack,
   Opportunity,
   OpportunityStatus,
   OpportunityType,
@@ -12,7 +15,11 @@ import type {
   ScanRun,
   ScanStatus,
   ScreeningQuestionItem,
+  TailoredCvData,
+  TailoringStatus,
   TechnoparkSeed,
+  UpskillGapItem,
+  UpskillReport,
 } from '../../shared/types.js';
 
 const TRACKING_PARAM = /^(utm_.*|trk|refId|trackingId|position|pageNum)$/;
@@ -23,9 +30,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   rpmLimit: 10,
   minScoreThreshold: 50,
   jobPrompt:
-    'Sen deneyimli bir İK uzmanısın. Aşağıdaki iş ilanını adayın CV ve profiline göre değerlendir. 0-100 arasında uygunluk puanı ver, kısa gerekçe yaz, en uygun CV\'yi seç ve Türkçe kısa bir ön yazı taslağı üret.',
+    'Sen deneyimli bir teknik işe alım uzmanısın. İş ilanını adayın CV ve profiline göre 5 boyutta değerlendir, ilanın diline (TR/EN) uygun ikna edici ve gerçeklere dayalı bir ön yazı hazırla.',
   teknokentPrompt:
-    'Sen bir teknokent firmasına başvuru e-postası hazırlayan asistansın. Firmanın faaliyet alanını değerlendir, adayın CV\'sine uygunluğunu 0-100 puanla belirt ve firmaya özel, kısa ve kibar bir Türkçe e-posta konusu ile gövdesi yaz.',
+    'Sen bir teknokent firmasına başvuru e-postası hazırlayan asistansın. Firmanın faaliyet alanını değerlendir, adayın CV\'sine uygunluğunu 0-100 puanla belirt ve firmaya özel, kısa ve kibar bir e-posta konusu ile gövdesi yaz.',
   smtpHost: 'smtp.gmail.com',
   smtpPort: 465,
   smtpUser: '',
@@ -45,6 +52,10 @@ const DEFAULT_PROFILE: CandidateProfile = {
   salaryExpectation: '',
   experienceSummary: '',
   notes: '',
+  languages: '',
+  militaryStatus: '',
+  dealBreakers: '',
+  starExamples: '',
 };
 
 export function normalizeJobUrl(rawUrl: string): string {
@@ -102,6 +113,15 @@ interface OpportunityRow {
   draft_subject: string;
   draft_body: string;
   screening_questions: string;
+  guard_warnings: string;
+  fit_breakdown: string | null;
+  tailoring_status: TailoringStatus;
+  tailored_cv_data: string | null;
+  tailored_cv_path: string | null;
+  use_tailored_cv: number;
+  reviewer_notes: string | null;
+  ats_report: string | null;
+  interview_prep: string | null;
   error_message: string | null;
   created_at: string;
   updated_at: string;
@@ -127,6 +147,14 @@ interface TechnoparkRow {
   is_custom: number;
 }
 
+interface UpskillReportRow {
+  id: number;
+  analyzed_count: number;
+  top_gaps_json: string;
+  summary_advice: string;
+  created_at: string;
+}
+
 export interface NewOpportunity {
   type: OpportunityType;
   dedupeKey: string;
@@ -138,6 +166,7 @@ export interface NewOpportunity {
   rawDescription: string;
   recipientEmail: string | null;
   emailType: EmailType;
+  guardWarnings?: string[];
 }
 
 export interface OpportunityFilter {
@@ -221,9 +250,9 @@ export class AppDatabase {
       .prepare(
         `INSERT INTO opportunities (
            type, dedupe_key, title, company, city, source_url, apply_mode, raw_description,
-           recipient_email, email_type, status, screening_questions, draft_subject, draft_body,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', '[]', '', '', ?, ?)`,
+           recipient_email, email_type, status, screening_questions, guard_warnings,
+           draft_subject, draft_body, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', '[]', ?, '', '', ?, ?)`,
       )
       .run(
         input.type,
@@ -236,6 +265,7 @@ export class AppDatabase {
         input.rawDescription,
         input.recipientEmail,
         input.emailType,
+        JSON.stringify(input.guardWarnings ?? []),
         timestamp,
         timestamp,
       );
@@ -251,12 +281,28 @@ export class AppDatabase {
       draftSubject: string;
       draftBody: string;
       status: OpportunityStatus;
+      fitBreakdown?: FitBreakdown | null;
+      tailoringStatus?: TailoringStatus;
+      guardWarnings?: string[];
     },
   ): Opportunity {
+    const current = this.getOpportunityById(id);
+    if (!current || current.status === 'completed' || current.status === 'rejected') {
+      return current!;
+    }
     this.db
       .prepare(
         `UPDATE opportunities
-         SET score = ?, reasoning = ?, selected_cv_id = ?, draft_subject = ?, draft_body = ?, status = ?, updated_at = ?
+         SET score = ?,
+             reasoning = ?,
+             selected_cv_id = ?,
+             draft_subject = ?,
+             draft_body = ?,
+             status = ?,
+             fit_breakdown = ?,
+             tailoring_status = ?,
+             guard_warnings = ?,
+             updated_at = ?
          WHERE id = ? AND status NOT IN ('completed', 'rejected')`,
       )
       .run(
@@ -266,23 +312,87 @@ export class AppDatabase {
         evaluation.draftSubject,
         evaluation.draftBody,
         evaluation.status,
+        evaluation.fitBreakdown === undefined
+          ? (current.fitBreakdown ? JSON.stringify(current.fitBreakdown) : null)
+          : (evaluation.fitBreakdown ? JSON.stringify(evaluation.fitBreakdown) : null),
+        evaluation.tailoringStatus ?? current.tailoringStatus,
+        JSON.stringify(evaluation.guardWarnings ?? current.guardWarnings),
         now(),
         id,
       );
     return this.getOpportunityById(id)!;
   }
 
+  saveOpportunityTailoring(
+    id: number,
+    data: {
+      tailoringStatus: TailoringStatus;
+      tailoredCvData?: TailoredCvData | null;
+      tailoredCvPath?: string | null;
+      useTailoredCv?: boolean;
+      reviewerNotes?: string | null;
+      atsReport?: AtsReport | null;
+      draftSubject?: string;
+      draftBody?: string;
+    },
+  ): Opportunity {
+    const current = this.getOpportunityById(id)!;
+    const nextCvData = data.tailoredCvData === undefined ? current.tailoredCvData : data.tailoredCvData;
+    const nextCvPath = data.tailoredCvPath === undefined ? current.tailoredCvPath : data.tailoredCvPath;
+    const nextUseTailored = data.useTailoredCv === undefined ? current.useTailoredCv : data.useTailoredCv;
+    const nextReviewerNotes = data.reviewerNotes === undefined ? current.reviewerNotes : data.reviewerNotes;
+    const nextAts = data.atsReport === undefined ? current.atsReport : data.atsReport;
+
+    this.db
+      .prepare(
+        `UPDATE opportunities
+         SET tailoring_status = ?,
+             tailored_cv_data = ?,
+             tailored_cv_path = ?,
+             use_tailored_cv = ?,
+             reviewer_notes = ?,
+             ats_report = ?,
+             draft_subject = ?,
+             draft_body = ?,
+             updated_at = ?
+         WHERE id = ? AND status NOT IN ('completed', 'rejected')`,
+      )
+      .run(
+        data.tailoringStatus,
+        nextCvData ? JSON.stringify(nextCvData) : null,
+        nextCvPath,
+        nextUseTailored ? 1 : 0,
+        nextReviewerNotes,
+        nextAts ? JSON.stringify(nextAts) : null,
+        data.draftSubject ?? current.draftSubject,
+        data.draftBody ?? current.draftBody,
+        now(),
+        id,
+      );
+    return this.getOpportunityById(id)!;
+  }
+
+  saveOpportunityInterviewPrep(id: number, pack: InterviewPrepPack): Opportunity {
+    this.db
+      .prepare('UPDATE opportunities SET interview_prep = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(pack), now(), id);
+    return this.getOpportunityById(id)!;
+  }
+
   updateOpportunityDraft(
     id: number,
-    draft: Partial<Pick<Opportunity, 'draftSubject' | 'draftBody' | 'selectedCvId'>>,
+    draft: Partial<Pick<Opportunity, 'draftSubject' | 'draftBody' | 'selectedCvId' | 'useTailoredCv'>>,
   ): Opportunity {
     const current = this.getOpportunityById(id)!;
     this.db
-      .prepare('UPDATE opportunities SET draft_subject = ?, draft_body = ?, selected_cv_id = ?, updated_at = ? WHERE id = ?')
+      .prepare(
+        'UPDATE opportunities SET draft_subject = ?, draft_body = ?, selected_cv_id = ?, use_tailored_cv = ?, updated_at = ? WHERE id = ?',
+      )
       .run(
         draft.draftSubject ?? current.draftSubject,
         draft.draftBody ?? current.draftBody,
         draft.selectedCvId === undefined ? current.selectedCvId : draft.selectedCvId,
+        (draft.useTailoredCv === undefined ? current.useTailoredCv : draft.useTailoredCv) ? 1 : 0,
         now(),
         id,
       );
@@ -351,9 +461,6 @@ export class AppDatabase {
   }
 
   addCustomTechnopark(input: { city: string; name: string; directoryUrl: string | null; isCustom?: boolean }): TechnoparkSeed {
-    // Defaults to custom: the HTTP endpoint adds user-defined parks. The
-    // built-in seed passes isCustom: false so the 15 shipped technoparks do
-    // not show the "özel" badge in the UI.
     const isCustom = input.isCustom ?? true;
     const result = this.db
       .prepare('INSERT INTO technoparks (city, name, directory_url, is_custom) VALUES (?, ?, ?, ?)')
@@ -395,6 +502,27 @@ export class AppDatabase {
     return this.getScanRun(id)!;
   }
 
+  saveUpskillReport(input: Omit<UpskillReport, 'id' | 'createdAt'>): UpskillReport {
+    const createdAt = now();
+    const result = this.db
+      .prepare(
+        `INSERT INTO upskill_reports (analyzed_count, top_gaps_json, summary_advice, created_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(input.analyzedCount, JSON.stringify(input.topGaps), input.summaryAdvice, createdAt);
+    const row = this.db
+      .prepare('SELECT * FROM upskill_reports WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as unknown as UpskillReportRow;
+    return toUpskillReport(row);
+  }
+
+  getLatestUpskillReport(): UpskillReport | null {
+    const row = this.db
+      .prepare('SELECT * FROM upskill_reports ORDER BY id DESC LIMIT 1')
+      .get() as unknown as UpskillReportRow | undefined;
+    return row ? toUpskillReport(row) : null;
+  }
+
   private getScanRun(id: number): ScanRun | undefined {
     const row = this.db.prepare('SELECT * FROM scan_runs WHERE id = ?').get(id) as unknown as ScanRunRow | undefined;
     return row ? toScanRun(row) : undefined;
@@ -423,74 +551,107 @@ export class AppDatabase {
 
   private migrate(): void {
     const { user_version: version } = this.db.prepare('PRAGMA user_version').get() as { user_version: number };
-    if (version >= 1) return;
-    this.db.exec(`
-      CREATE TABLE cvs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        label TEXT NOT NULL,
-        original_name TEXT NOT NULL,
-        file_path TEXT NOT NULL,
-        extracted_text TEXT NOT NULL,
-        is_default INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      );
+    if (version < 1) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS cvs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          label TEXT NOT NULL,
+          original_name TEXT NOT NULL,
+          file_path TEXT NOT NULL,
+          extracted_text TEXT NOT NULL,
+          is_default INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
 
-      CREATE TABLE candidate_profile (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        data TEXT NOT NULL
-      );
+        CREATE TABLE IF NOT EXISTS candidate_profile (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          data TEXT NOT NULL
+        );
 
-      CREATE TABLE settings (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        data TEXT NOT NULL
-      );
+        CREATE TABLE IF NOT EXISTS settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          data TEXT NOT NULL
+        );
 
-      CREATE TABLE opportunities (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        type TEXT NOT NULL,
-        dedupe_key TEXT NOT NULL UNIQUE,
-        title TEXT NOT NULL,
-        company TEXT NOT NULL,
-        city TEXT,
-        source_url TEXT NOT NULL,
-        apply_mode TEXT NOT NULL,
-        raw_description TEXT NOT NULL,
-        recipient_email TEXT,
-        email_type TEXT,
-        status TEXT NOT NULL,
-        score INTEGER,
-        reasoning TEXT,
-        selected_cv_id INTEGER REFERENCES cvs(id) ON DELETE SET NULL,
-        draft_subject TEXT NOT NULL DEFAULT '',
-        draft_body TEXT NOT NULL DEFAULT '',
-        screening_questions TEXT NOT NULL DEFAULT '[]',
-        error_message TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
+        CREATE TABLE IF NOT EXISTS opportunities (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          type TEXT NOT NULL,
+          dedupe_key TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          company TEXT NOT NULL,
+          city TEXT,
+          source_url TEXT NOT NULL,
+          apply_mode TEXT NOT NULL,
+          raw_description TEXT NOT NULL,
+          recipient_email TEXT,
+          email_type TEXT,
+          status TEXT NOT NULL,
+          score INTEGER,
+          reasoning TEXT,
+          selected_cv_id INTEGER REFERENCES cvs(id) ON DELETE SET NULL,
+          draft_subject TEXT NOT NULL DEFAULT '',
+          draft_body TEXT NOT NULL DEFAULT '',
+          screening_questions TEXT NOT NULL DEFAULT '[]',
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
 
-      CREATE TABLE scan_runs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        kind TEXT NOT NULL,
-        params TEXT NOT NULL,
-        status TEXT NOT NULL,
-        discovered_count INTEGER NOT NULL DEFAULT 0,
-        processed_count INTEGER NOT NULL DEFAULT 0,
-        error_message TEXT,
-        created_at TEXT NOT NULL,
-        finished_at TEXT
-      );
+        CREATE TABLE IF NOT EXISTS scan_runs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          params TEXT NOT NULL,
+          status TEXT NOT NULL,
+          discovered_count INTEGER NOT NULL DEFAULT 0,
+          processed_count INTEGER NOT NULL DEFAULT 0,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          finished_at TEXT
+        );
 
-      CREATE TABLE technoparks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        city TEXT NOT NULL,
-        name TEXT NOT NULL,
-        directory_url TEXT,
-        is_custom INTEGER NOT NULL DEFAULT 0
-      );
+        CREATE TABLE IF NOT EXISTS technoparks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          city TEXT NOT NULL,
+          name TEXT NOT NULL,
+          directory_url TEXT,
+          is_custom INTEGER NOT NULL DEFAULT 0
+        );
 
-      PRAGMA user_version = 1;
-    `);
+        PRAGMA user_version = 1;
+      `);
+    }
+
+    if (version < 2) {
+      const existingCols = new Set(
+        (this.db.prepare('PRAGMA table_info(opportunities)').all() as { name: string }[]).map((c) => c.name),
+      );
+      const addCol = (col: string, ddl: string) => {
+        if (!existingCols.has(col)) {
+          this.db.exec(`ALTER TABLE opportunities ADD COLUMN ${col} ${ddl}`);
+        }
+      };
+
+      addCol('guard_warnings', "TEXT NOT NULL DEFAULT '[]'");
+      addCol('fit_breakdown', 'TEXT');
+      addCol('tailoring_status', "TEXT NOT NULL DEFAULT 'none'");
+      addCol('tailored_cv_data', 'TEXT');
+      addCol('tailored_cv_path', 'TEXT');
+      addCol('use_tailored_cv', 'INTEGER NOT NULL DEFAULT 0');
+      addCol('reviewer_notes', 'TEXT');
+      addCol('ats_report', 'TEXT');
+      addCol('interview_prep', 'TEXT');
+
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS upskill_reports (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          analyzed_count INTEGER NOT NULL DEFAULT 0,
+          top_gaps_json TEXT NOT NULL DEFAULT '[]',
+          summary_advice TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 2;
+      `);
+    }
   }
 }
 
@@ -529,7 +690,16 @@ function toOpportunity(row: OpportunityRow): Opportunity {
     selectedCvId: row.selected_cv_id,
     draftSubject: row.draft_subject,
     draftBody: row.draft_body,
-    screeningQuestions: JSON.parse(row.screening_questions) as ScreeningQuestionItem[],
+    screeningQuestions: JSON.parse(row.screening_questions || '[]') as ScreeningQuestionItem[],
+    guardWarnings: JSON.parse(row.guard_warnings || '[]') as string[],
+    fitBreakdown: row.fit_breakdown ? (JSON.parse(row.fit_breakdown) as FitBreakdown) : null,
+    tailoringStatus: row.tailoring_status ?? 'none',
+    tailoredCvData: row.tailored_cv_data ? (JSON.parse(row.tailored_cv_data) as TailoredCvData) : null,
+    tailoredCvPath: row.tailored_cv_path ?? null,
+    useTailoredCv: row.use_tailored_cv === 1,
+    reviewerNotes: row.reviewer_notes ?? null,
+    atsReport: row.ats_report ? (JSON.parse(row.ats_report) as AtsReport) : null,
+    interviewPrep: row.interview_prep ? (JSON.parse(row.interview_prep) as InterviewPrepPack) : null,
     errorMessage: row.error_message,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -557,5 +727,15 @@ function toTechnopark(row: TechnoparkRow): TechnoparkSeed {
     name: row.name,
     directoryUrl: row.directory_url,
     isCustom: row.is_custom === 1,
+  };
+}
+
+function toUpskillReport(row: UpskillReportRow): UpskillReport {
+  return {
+    id: row.id,
+    analyzedCount: row.analyzed_count,
+    topGaps: JSON.parse(row.top_gaps_json || '[]') as UpskillGapItem[],
+    summaryAdvice: row.summary_advice,
+    createdAt: row.created_at,
   };
 }

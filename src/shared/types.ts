@@ -1,4 +1,9 @@
-export type OpportunityType = 'job_linkedin' | 'job_kariyernet' | 'teknokent_email';
+export type OpportunityType =
+  | 'job_linkedin'
+  | 'job_kariyernet'
+  | 'job_youthall'
+  | 'teknokent_email'
+  | 'manual_job';
 
 export type ApplyMode = 'easy_apply' | 'external' | 'email';
 
@@ -15,9 +20,11 @@ export type OpportunityStatus =
   | 'failed'
   | 'rejected';
 
+export type TailoringStatus = 'none' | 'generating' | 'ready' | 'quota_skipped' | 'failed';
+
 export type BrowserState = 'closed' | 'idle' | 'busy' | 'waiting_for_user_login' | 'waiting_form_review';
 
-export type ScanKind = 'linkedin' | 'kariyernet' | 'teknokent';
+export type ScanKind = 'linkedin' | 'kariyernet' | 'youthall' | 'teknokent';
 
 export type ScanStatus = 'running' | 'completed' | 'failed';
 
@@ -43,6 +50,10 @@ export interface CandidateProfile {
   salaryExpectation: string;
   experienceSummary: string;
   notes: string;
+  languages: string;
+  militaryStatus: string;
+  dealBreakers: string;
+  starExamples: string;
 }
 
 export interface AppSettings {
@@ -64,6 +75,100 @@ export interface ScreeningQuestionItem {
   answer: string;
 }
 
+export interface FitBreakdown {
+  technicalSkills: number;
+  experienceMatch: number;
+  workModeLocation: number;
+  languageGateScore: number;
+  trMarketFit: number;
+  detectedLanguage: 'tr' | 'en';
+  languageGateStatus: 'pass' | 'flag' | 'fail';
+  languageGateNote: string;
+  dealBreakerTriggered: boolean;
+  dealBreakerReason: string | null;
+}
+
+export interface TailoredCvExperience {
+  role: string;
+  company: string;
+  period: string;
+  location: string;
+  bullets: string[];
+}
+
+export interface TailoredCvProject {
+  name: string;
+  detail: string;
+}
+
+export interface TailoredCvSkillGroup {
+  category: string;
+  items: string[];
+}
+
+export interface TailoredCvEducation {
+  degree: string;
+  school: string;
+  year: string;
+}
+
+export interface TailoredCvData {
+  language: 'tr' | 'en';
+  fullName: string;
+  targetHeadline: string;
+  contactLine: string;
+  linksLine: string;
+  summary: string;
+  experience: TailoredCvExperience[];
+  projects: TailoredCvProject[];
+  skills: TailoredCvSkillGroup[];
+  education: TailoredCvEducation[];
+  languages: string[];
+}
+
+export interface AtsReport {
+  coveragePercent: number;
+  matchedKeywords: string[];
+  honestGaps: string[];
+  contactLayerOk: boolean;
+  pageCount: number;
+}
+
+export interface InterviewQuestionItem {
+  question: string;
+  whyAsked: string;
+  starAnswer: string;
+}
+
+export interface InterviewGapBridge {
+  gap: string;
+  honestBridge: string;
+}
+
+export interface InterviewPrepPack {
+  language: 'tr' | 'en';
+  companyBrief: string;
+  likelyQuestions: InterviewQuestionItem[];
+  gapBridges: InterviewGapBridge[];
+  questionsToAsk: string[];
+  createdAt: string;
+}
+
+export interface UpskillGapItem {
+  skill: string;
+  frequency: number;
+  priority: 'high' | 'medium' | 'low';
+  studyPlan: string;
+}
+
+export interface UpskillReport {
+  id: number;
+  analyzedCount: number;
+  topGaps: UpskillGapItem[];
+  summaryAdvice: string;
+  createdAt: string;
+}
+
 export interface Opportunity {
   id: number;
   type: OpportunityType;
@@ -83,6 +188,15 @@ export interface Opportunity {
   draftSubject: string;
   draftBody: string;
   screeningQuestions: ScreeningQuestionItem[];
+  guardWarnings: string[];
+  fitBreakdown: FitBreakdown | null;
+  tailoringStatus: TailoringStatus;
+  tailoredCvData: TailoredCvData | null;
+  tailoredCvPath: string | null;
+  useTailoredCv: boolean;
+  reviewerNotes: string | null;
+  atsReport: AtsReport | null;
+  interviewPrep: InterviewPrepPack | null;
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
@@ -108,7 +222,7 @@ export interface TechnoparkSeed {
   isCustom: boolean;
 }
 
-/** A job listing discovered by a read-only platform scan (LinkedIn / Kariyer.net). */
+/** A job listing discovered by a read-only platform scan (LinkedIn / Kariyer.net / Youthall). */
 export interface DiscoveredJob {
   title: string;
   company: string;
