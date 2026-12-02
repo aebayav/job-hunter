@@ -197,6 +197,9 @@ export function ApprovalQueueView({
   const busy = current !== null && pending !== null && pending.id === current.id;
   const pendingKind = busy ? pending?.kind : undefined;
   const executing = current?.status === 'approved_executing';
+  // Tailored CV (Drafter → Reviewer → PDF) is still being produced; approving
+  // now would submit the unreviewed Step-1 draft with the raw CV mid-pipeline.
+  const tailoringBusy = current?.tailoringStatus === 'generating';
 
   const editDraft = (id: number, patch: Partial<OpportunityDraft>): void => {
     setEdits((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
@@ -276,7 +279,19 @@ export function ApprovalQueueView({
 
   const handleRegenerate = (): void => {
     if (!current || !onRegenerateCv) return;
-    runAction('regen', () => onRegenerateCv(current.id));
+    const id = current.id;
+    runAction('regen', async () => {
+      await onRegenerateCv(id);
+      // The server regenerated the subject/body/CV fields; local draft edits now
+      // shadow the fresh values (they would win in `draft` and even be written
+      // back on approve), so drop them once regeneration has completed.
+      setEdits((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    });
   };
 
   const primaryLabel = (): string => {
@@ -655,38 +670,47 @@ export function ApprovalQueueView({
               )}
 
               {current.status !== 'discovered' && current.status !== 'completed' && current.status !== 'rejected' && (
-                <footer className="detail-actions">
-                  <button
-                    type="button"
-                    className="btn btn-quiet-danger"
-                    onClick={handleReject}
-                    disabled={busy || executing}
-                  >
-                    {pendingKind === 'reject' ? 'Reddediliyor…' : 'Reddet'}
-                  </button>
-                  {actionError && (
-                    <p className="action-error" role="alert">
-                      {actionError}
-                    </p>
+                <>
+                  {tailoringBusy && (
+                    <p className="detail-note">Terzi işi CV hazırlanıyor; işlem bitince onaylayabilirsiniz.</p>
                   )}
-                  {current.status === 'waiting_form_review' ? (
-                    <button type="button" className="btn btn-primary" onClick={handleConfirm} disabled={busy}>
-                      {pendingKind === 'confirm' ? 'Tamamlanıyor…' : 'Son Gönderimi Tamamla'}
+                  <footer className="detail-actions">
+                    <button
+                      type="button"
+                      className="btn btn-quiet-danger"
+                      onClick={handleReject}
+                      disabled={busy || executing}
+                    >
+                      {pendingKind === 'reject' ? 'Reddediliyor…' : 'Reddet'}
                     </button>
-                  ) : (
-                    current.status !== 'below_threshold' &&
-                    draft && (
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={handleApprove}
-                        disabled={busy || executing}
-                      >
-                        {executing ? 'Onay İşlemi Sürüyor…' : primaryLabel()}
+                    {actionError && (
+                      <p className="action-error" role="alert">
+                        {actionError}
+                      </p>
+                    )}
+                    {current.status === 'waiting_form_review' ? (
+                      <button type="button" className="btn btn-primary" onClick={handleConfirm} disabled={busy}>
+                        {pendingKind === 'confirm' ? 'Tamamlanıyor…' : 'Son Gönderimi Tamamla'}
                       </button>
-                    )
-                  )}
-                </footer>
+                    ) : (
+                      current.status !== 'below_threshold' &&
+                      draft && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={handleApprove}
+                          disabled={busy || executing || tailoringBusy}
+                        >
+                          {executing
+                            ? 'Onay İşlemi Sürüyor…'
+                            : tailoringBusy
+                              ? 'CV Hazırlanıyor…'
+                              : primaryLabel()}
+                        </button>
+                      )
+                    )}
+                  </footer>
+                </>
               )}
 
               {(current.status === 'completed' || current.status === 'rejected') && (
