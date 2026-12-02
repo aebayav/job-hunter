@@ -11,7 +11,7 @@ Hiçbir e-posta veya başvuru, siz **Onay Kuyruğu**'nda açıkça onaylamadan g
 
 ## İlk Kurulum
 
-1. **Gemini API anahtarı:** [Google AI Studio](https://aistudio.google.com/app/apikey) üzerinden ücretsiz bir anahtar alıp **Promptlar & Ayarlar** ekranına kaydedin (`gemini-2.5-flash` varsayılan modeldir; RPM sınırı ve eşik puanı ayarlanabilir).
+1. **Gemini API anahtarı:** [Google AI Studio](https://aistudio.google.com/app/apikey) üzerinden ücretsiz bir anahtar alıp **Promptlar & Ayarlar** ekranına kaydedin (`gemini-3.5-flash-lite` varsayılan modeldir; RPM sınırı ve eşik puanı ayarlanabilir).
 2. **SMTP e-posta:** Gmail kullanıyorsanız hesabınız için bir [Uygulama Parolası](https://myaccount.google.com/apppasswords) oluşturup SMTP alanlarına girin (`smtp.gmail.com`, port `465`) ve **"SMTP Bağlantısını Test Et"** ile doğrulayın.
 3. **CV ve Otomatik Profil (`/setup`):** **CV'ler & Profil** ekranından PDF CV(ler)inizi yükleyin (taranmış/görsel olmayan metin tabanlı PDF), ardından **"CV'lerden Otomatik Doldur"** butonuyla diller, askerlik durumu ve STAR mülakat örneklerini tek tıkla doldurup kırmızı çizgilerinizi kaydedin.
 

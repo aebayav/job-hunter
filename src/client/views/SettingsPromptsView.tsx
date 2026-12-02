@@ -168,7 +168,7 @@ export function SettingsPromptsView({ settings, onSaveSettings, onTestSmtp, onRe
                 id="settings-model"
                 className="input"
                 value={form.geminiModel}
-                placeholder="gemini-2.5-flash"
+                placeholder="gemini-3.5-flash-lite"
                 onChange={(event) => setField('geminiModel', event.target.value)}
               />
             </div>

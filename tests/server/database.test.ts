@@ -46,9 +46,9 @@ describe('AppDatabase & deduplication', () => {
     expect(duplicate.record.status).toBe('completed');
   });
 
-  it('seeds default settings (gemini-2.5-flash, 10 RPM, 50 threshold) and Turkish prompts', () => {
+  it('seeds default settings (gemini-3.5-flash-lite, 10 RPM, 50 threshold) and Turkish prompts', () => {
     const settings = db.getSettings();
-    expect(settings.geminiModel).toBe('gemini-2.5-flash');
+    expect(settings.geminiModel).toBe('gemini-3.5-flash-lite');
     expect(settings.rpmLimit).toBe(10);
     expect(settings.minScoreThreshold).toBe(50);
     expect(settings.jobPrompt.length).toBeGreaterThan(20);

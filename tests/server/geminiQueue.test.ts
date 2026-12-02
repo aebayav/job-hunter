@@ -79,7 +79,7 @@ describe('RateLimitQueue & GeminiService', () => {
       opportunity: { id: 1, type: 'teknokent_email', title: 'SimSoft', company: 'SimSoft', rawDescription: 'Go backend' } as any,
       cvs: [{ id: 3, label: 'Backend CV', extractedText: 'Go developer', isDefault: true } as any],
       profile: { fullName: 'Ada Lovelace' } as any,
-      settings: { geminiApiKey: 'test-key', geminiModel: 'gemini-2.5-flash', jobPrompt: 'p1', teknokentPrompt: 'p2' } as any,
+      settings: { geminiApiKey: 'test-key', geminiModel: 'gemini-3.5-flash-lite', jobPrompt: 'p1', teknokentPrompt: 'p2' } as any,
     });
     expect(out.score).toBe(87);
     expect(out.selectedCvId).toBe(3);

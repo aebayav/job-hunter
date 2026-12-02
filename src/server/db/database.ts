@@ -26,7 +26,7 @@ const TRACKING_PARAM = /^(utm_.*|trk|refId|trackingId|position|pageNum)$/;
 
 const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-3.5-flash-lite',
   rpmLimit: 10,
   minScoreThreshold: 50,
   jobPrompt:
