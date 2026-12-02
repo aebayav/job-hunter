@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Browser } from 'playwright';
 import {
   renderTailoredCvHtml,
   computeAtsReport,
@@ -90,5 +91,56 @@ describe('TailoredPdfCompiler & ATS verification', () => {
       declaredHonestGaps: [],
     });
     expect(report.contactLayerOk).toBe(false);
+  });
+
+  it('relaunches the headless browser after a failed launch or a crash instead of caching the dead promise', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-tailored-relaunch-'));
+    const disconnectedHandlers: Record<string, () => void> = {};
+    const pageMock = {
+      setContent: vi.fn(async () => undefined),
+      pdf: vi.fn(async () => new Uint8Array(Buffer.from('%PDF-1.4 relaunched'))),
+      close: vi.fn(async () => undefined),
+    };
+    const browserMock = {
+      newPage: vi.fn(async () => pageMock),
+      on: vi.fn((event: string, handler: () => void) => {
+        disconnectedHandlers[event] = handler;
+      }),
+      close: vi.fn(async () => undefined),
+    };
+    let launchCalls = 0;
+    const browserLauncher = vi.fn(async (): Promise<Browser> => {
+      launchCalls += 1;
+      if (launchCalls === 1) throw new Error('chromium launch failed');
+      return browserMock as unknown as Browser;
+    });
+    const pdfInspector = vi.fn(async () => ({ text: 'TypeScript Go', pageCount: 1 }));
+    const compiler = new TailoredPdfCompiler({ outputDir: tmpDir, browserLauncher, pdfInspector });
+    const params = {
+      opportunityId: 77,
+      cvData: sampleCv,
+      profile: { email: '', phone: '' } as any,
+      postingText: 'TypeScript developer',
+      honestGaps: [],
+    };
+
+    // First compile: launch fails and must reject (not cache the failure).
+    await expect(compiler.compileAndVerify(params)).rejects.toThrow('chromium launch failed');
+
+    // Second compile: the rejected promise was dropped, so a fresh launch succeeds.
+    const second = await compiler.compileAndVerify(params);
+    expect(launchCalls).toBe(2);
+    expect(second.atsReport.pageCount).toBe(1);
+    expect(fs.existsSync(second.pdfPath)).toBe(true);
+
+    // Third compile after the browser crashes (disconnected): relaunch again.
+    disconnectedHandlers['disconnected']();
+    const third = await compiler.compileAndVerify(params);
+    expect(launchCalls).toBe(3);
+    expect(third.atsReport.contactLayerOk).toBe(true);
+
+    await compiler.close();
+    expect(browserMock.close).toHaveBeenCalledTimes(1);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

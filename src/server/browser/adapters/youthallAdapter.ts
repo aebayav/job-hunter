@@ -118,7 +118,7 @@ export class YouthallAdapter {
             })
             .catch(() => '');
 
-          const { cleanedText } = sanitizeAndInspectPosting(bodyHtml);
+          const { cleanedText, warnings } = sanitizeAndInspectPosting(bodyHtml);
           if (cleanedText.length < 30) continue;
 
           jobs.push({
@@ -128,6 +128,9 @@ export class YouthallAdapter {
             sourceUrl: card.sourceUrl,
             applyMode: 'external',
             rawDescription: cleanedText.slice(0, 5000),
+            // The orchestrator re-runs PostingGuard on the already-cleaned text,
+            // which cannot see the hidden blocks removed here — carry them out.
+            guardWarnings: warnings,
           });
           await delay(450);
         }

@@ -9,8 +9,12 @@ export class ManualPostingInputError extends Error {
   }
 }
 
+// Blocks loopback, RFC1918, link-local IPv4, plus the IPv6 forms Node's URL
+// serializer keeps bracketed: IPv6 loopback/unspecified (::1/::), IPv4-mapped
+// (::ffff:x, hex or dotted — includes [::ffff:127.0.0.1] → [::ffff:7f00:1]),
+// link-local fe80::/10, and unique-local fc00::/7.
 const PRIVATE_HOST_PATTERN =
-  /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|0\.0\.0\.0|\[::1\])$/i;
+  /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|0\.0\.0\.0|\[::1\]|\[::\]|\[::ffff:[0-9a-f:.]+\]|\[fe[89ab][0-9a-f:]*\]|\[f[cd][0-9a-f]{2}[0-9a-f:]*\])$/i;
 
 function validatePublicHttpUrl(rawUrl: string): string {
   let parsed: URL;
@@ -93,6 +97,9 @@ export async function ingestManualPosting(
       const timer = setTimeout(() => controller.abort(), 12_000);
       try {
         const res = await fetchFn(canonicalUrl, {
+          // SSRF guard: never follow redirects — a public job URL could redirect
+          // to an internal address that passed the hostname check above.
+          redirect: 'error',
           headers: {
             'User-Agent':
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -100,6 +107,11 @@ export async function ingestManualPosting(
           },
           signal: controller.signal,
         });
+        if (res.redirected || (res.status >= 300 && res.status < 400)) {
+          throw new ManualPostingInputError(
+            'İlan bağlantısı başka bir adrese yönlendiriyor; güvenlik nedeniyle yönlendirmeler izlenmez. Lütfen ilan metnini doğrudan yapıştırın.',
+          );
+        }
         if (!res.ok) {
           throw new ManualPostingInputError(
             `İlan sayfası okunamadı (HTTP ${res.status}). Lütfen ilan metnini doğrudan yapıştırın.`,
@@ -111,8 +123,9 @@ export async function ingestManualPosting(
         contentToSanitize = html;
       } catch (err) {
         if (err instanceof ManualPostingInputError) throw err;
+        // redirect: 'error' rejects with a TypeError when the target redirects.
         throw new ManualPostingInputError(
-          'İlan bağlantısına erişilemedi; lütfen ilan metnini doğrudan yapıştırarak deneyin.',
+          'İlan bağlantısı başka bir adrese yönlendiriyor veya erişilemiyor; güvenlik nedeniyle yönlendirmeler izlenmez. Lütfen ilan metnini doğrudan yapıştırarak deneyin.',
         );
       } finally {
         clearTimeout(timer);

@@ -86,6 +86,13 @@ export interface FitBreakdown {
   languageGateNote: string;
   dealBreakerTriggered: boolean;
   dealBreakerReason: string | null;
+  /**
+   * Step-1 evaluation gaps persisted through the `fit_breakdown` JSON column so
+   * they survive below_threshold / quota_skipped / failed paths where no PDF (and
+   * therefore no `AtsReport`) is ever compiled. `AtsReport.honestGaps` remains the
+   * authoritative source whenever a tailored PDF was actually compiled.
+   */
+  honestGaps?: string[];
 }
 
 export interface TailoredCvExperience {
@@ -230,6 +237,12 @@ export interface DiscoveredJob {
   sourceUrl: string;
   applyMode: 'easy_apply' | 'external';
   rawDescription: string;
+  /**
+   * PostingGuard warnings captured by adapters that pre-sanitize detail-page
+   * HTML (e.g. Youthall). The orchestrator merges them with its own re-run so
+   * hidden-HTML/Unicode-tag warnings are never lost for pre-cleaned listings.
+   */
+  guardWarnings?: string[];
 }
 
 /** A technopark company whose website exposed at least one real email address. */

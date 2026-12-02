@@ -233,7 +233,10 @@ export class ScanOrchestrator {
       profile,
       settings,
       fitBreakdown: breakdown,
-      honestGaps: opportunity.atsReport?.honestGaps ?? [],
+      // AtsReport (compiled PDF values) is authoritative when present; fall back
+      // to the Step-1 gaps persisted in fitBreakdown for quota_skipped/failed
+      // records where no PDF was ever compiled.
+      honestGaps: opportunity.atsReport?.honestGaps ?? opportunity.fitBreakdown?.honestGaps ?? [],
       throwOnError: true,
     });
 
@@ -310,6 +313,12 @@ export class ScanOrchestrator {
       throw new OpportunityStateError(
         `Fırsat '${opportunity.status}' durumunda; yalnızca onay bekleyen veya başarısız olup tekrar denenebilir fırsatlar onaylanabilir.`,
       );
+    }
+    // API-level gate: the item stays visible in the approval queue, but the
+    // tailored CV (Drafter → Reviewer → PDF) is still being produced — approving
+    // now would submit the unreviewed Step-1 draft with the raw CV mid-pipeline.
+    if (opportunity.tailoringStatus === 'generating') {
+      throw new OpportunityStateError('Terzi işi CV hazırlanıyor; işlem bitince onaylayabilirsiniz.');
     }
 
     this.approvalInFlight.add(id);
@@ -438,7 +447,10 @@ export class ScanOrchestrator {
           rawDescription: guard.cleanedText || job.rawDescription,
           recipientEmail: null,
           emailType: null,
-          guardWarnings: guard.warnings,
+          // Merge adapter-side warnings (Youthall pre-sanitizes detail HTML, so
+          // the re-run above can no longer see those hidden blocks) with the
+          // orchestrator's own guard re-run warnings.
+          guardWarnings: [...(job.guardWarnings ?? []), ...guard.warnings],
         });
         if (!inserted) continue;
         discoveredCount += 1;
@@ -599,6 +611,10 @@ export class ScanOrchestrator {
       });
 
       const fb = result.fitBreakdown ?? null;
+      // Persist Step-1 honestGaps inside the fit_breakdown JSON column so they
+      // survive below_threshold / quota_skipped / failed paths (zero schema change);
+      // atsReport.honestGaps stays authoritative whenever a PDF was compiled.
+      const fbWithGaps = fb ? { ...fb, honestGaps: result.honestGaps ?? [] } : fb;
       const blockedByGate = fb?.dealBreakerTriggered === true || fb?.languageGateStatus === 'fail';
       const passesThreshold = !blockedByGate && result.score >= settings.minScoreThreshold;
 
@@ -608,7 +624,7 @@ export class ScanOrchestrator {
         selectedCvId: result.selectedCvId,
         draftSubject: result.draftSubject,
         draftBody: result.draftBody,
-        fitBreakdown: fb,
+        fitBreakdown: fbWithGaps,
         guardWarnings: mergedWarnings,
         status: passesThreshold ? 'pending_approval' : 'below_threshold',
       });
@@ -689,7 +705,10 @@ export class ScanOrchestrator {
 
       const reviewed = await geminiService.reviewTailoredApplication({
         opportunity: params.opportunity,
-        sourceCvText: params.selectedCv.extractedText,
+        // The Drafter may pull authentic facts from ANY uploaded CV, so the
+        // Reviewer must fact-check against all of them — not just the selected
+        // one — or it would strip legitimate, verifiable claims.
+        sourceCvText: params.allCvs.map((c) => `[${c.label}]\n${c.extractedText}`).join('\n\n'),
         profile: params.profile,
         draftedCv: drafted.tailoredCvData,
         draftSubject: drafted.draftSubject,

@@ -259,20 +259,29 @@ async function defaultInspectPdf(buffer: Uint8Array): Promise<{ text: string; pa
   };
 }
 
+function defaultLaunchHeadlessBrowser(): Promise<Browser> {
+  return chromium.launch({ headless: true }).catch(async () => {
+    return chromium.launch({ headless: true, channel: 'chrome' });
+  });
+}
+
 export class TailoredPdfCompiler {
   private readonly outputDir: string;
   private readonly htmlToPdfFn?: (html: string) => Promise<Uint8Array>;
   private readonly pdfInspector: (buffer: Uint8Array) => Promise<{ text: string; pageCount: number }>;
+  private readonly browserLauncher: () => Promise<Browser>;
   private browserPromise: Promise<Browser> | null = null;
 
   constructor(opts: {
     outputDir: string;
     htmlToPdf?: (html: string) => Promise<Uint8Array>;
     pdfInspector?: (buffer: Uint8Array) => Promise<{ text: string; pageCount: number }>;
+    browserLauncher?: () => Promise<Browser>;
   }) {
     this.outputDir = opts.outputDir;
     this.htmlToPdfFn = opts.htmlToPdf;
     this.pdfInspector = opts.pdfInspector ?? defaultInspectPdf;
+    this.browserLauncher = opts.browserLauncher ?? defaultLaunchHeadlessBrowser;
   }
 
   async compileAndVerify(params: {
@@ -318,9 +327,22 @@ export class TailoredPdfCompiler {
 
   private async getBrowser(): Promise<Browser> {
     if (!this.browserPromise) {
-      this.browserPromise = chromium.launch({ headless: true }).catch(async () => {
-        return chromium.launch({ headless: true, channel: 'chrome' });
-      });
+      const launchPromise = this.browserLauncher();
+      this.browserPromise = launchPromise;
+      void launchPromise.then(
+        (browser) => {
+          // A crashed/killed headless Chromium must relaunch on the next compile
+          // instead of serving a dead browser promise forever.
+          browser.on('disconnected', () => {
+            if (this.browserPromise === launchPromise) this.browserPromise = null;
+          });
+        },
+        () => {
+          // Launch failed: drop the rejected promise so the next compile
+          // retries a fresh launch; the current caller still sees the error.
+          if (this.browserPromise === launchPromise) this.browserPromise = null;
+        },
+      );
     }
     return this.browserPromise;
   }
