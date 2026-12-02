@@ -462,6 +462,11 @@ export function ApprovalQueueView({
                         {current.tailoringStatus === 'quota_skipped' && (
                           <span className="badge badge-form">Kota nedeniyle atlandı (ham CV seçili)</span>
                         )}
+                        {current.tailoringStatus === 'none' && (
+                          <span className="badge badge-muted">
+                            Puan 80 altı: ham CV seçili, terzi işi CV için &quot;CV Yenile&quot;
+                          </span>
+                        )}
                         {current.tailoringStatus === 'generating' && (
                           <span className="badge badge-muted">Terzi işi CV üretiliyor…</span>
                         )}

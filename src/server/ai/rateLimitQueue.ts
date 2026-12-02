@@ -15,9 +15,19 @@ export class QuotaExhaustedError extends Error {
   }
 }
 
+export class GeminiTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Gemini isteği ${Math.round(timeoutMs / 1000)} sn içinde yanıt vermedi (zaman aşımı)`);
+    this.name = 'GeminiTimeoutError';
+  }
+}
+
 interface RateLimitQueueOptions {
   rpmLimit: number;
   maxRetries?: number;
+  /** Retries for 5xx/timeouts (model overloaded, network). */
+  maxTransientRetries?: number;
+  requestTimeoutMs?: number;
   sleepFn?: (ms: number) => Promise<void>;
   onStatsChange?: (stats: RateLimitQueueStats) => void;
 }
@@ -27,6 +37,8 @@ const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(reso
 export class RateLimitQueue {
   private rpmLimit: number;
   private readonly maxRetries: number;
+  private readonly maxTransientRetries: number;
+  private readonly requestTimeoutMs: number;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly onStatsChange?: (stats: RateLimitQueueStats) => void;
   private readonly startTimes: number[] = [];
@@ -39,6 +51,8 @@ export class RateLimitQueue {
   constructor(opts: RateLimitQueueOptions) {
     this.rpmLimit = Math.max(1, opts.rpmLimit);
     this.maxRetries = Math.max(0, opts.maxRetries ?? 2);
+    this.maxTransientRetries = Math.max(0, opts.maxTransientRetries ?? 3);
+    this.requestTimeoutMs = Math.max(1, opts.requestTimeoutMs ?? 90_000);
     this.sleepFn = opts.sleepFn ?? realSleep;
     this.onStatsChange = opts.onStatsChange;
   }
@@ -70,8 +84,15 @@ export class RateLimitQueue {
       this.emitStats();
 
       try {
-        return await fn();
+        return await this.withTimeout(fn);
       } catch (error) {
+        if (this.isTransientError(error)) {
+          // 503 "high demand", 500, ağ kopması, zaman aşımı: kota sorunu
+          // değil, kısa bir beklemeyle genelde düzelir.
+          if (attempt >= this.maxTransientRetries) throw error;
+          await this.sleep((2 ** attempt) * 5000);
+          continue;
+        }
         if (!this.isRateLimitError(error)) {
           throw error;
         }
@@ -132,6 +153,37 @@ export class RateLimitQueue {
     while (this.startTimes.length > 0 && now - this.startTimes[0] >= 60000) {
       this.startTimes.shift();
     }
+  }
+
+  /**
+   * The queue runs one request at a time, so a single request that never
+   * answers would stall every evaluation behind it. Each call is capped.
+   */
+  private async withTimeout<T>(fn: () => Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new GeminiTimeoutError(this.requestTimeoutMs)),
+        this.requestTimeoutMs,
+      );
+    });
+    try {
+      return await Promise.race([fn(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private isTransientError(error: unknown): boolean {
+    if (error instanceof GeminiTimeoutError) return true;
+    if (typeof error !== 'object' || error === null) {
+      return /\b(500|502|503|504)\b|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|high demand|overloaded/i.test(String(error));
+    }
+    const candidate = error as { status?: unknown; message?: unknown; code?: unknown };
+    if (typeof candidate.status === 'number' && [500, 502, 503, 504].includes(candidate.status)) return true;
+    return /\b(500|502|503|504)\b|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|high demand|overloaded|fetch failed|ECONNRESET|ETIMEDOUT/i.test(
+      `${String(candidate.message ?? '')} ${String(candidate.code ?? '')}`,
+    );
   }
 
   private isRateLimitError(error: unknown): boolean {

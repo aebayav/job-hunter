@@ -100,6 +100,38 @@ describe('Upfront tailoring pipeline & quota/deal-breaker guards', () => {
     expect(draftSpy).not.toHaveBeenCalled();
   });
 
+  it('queues 60-79 scores with the raw CV and skips automatic tailoring (on-demand only)', async () => {
+    const draftSpy = vi.fn();
+    const geminiService = {
+      evaluateOpportunity: vi.fn().mockResolvedValue({
+        score: 72,
+        reasoning: 'Orta uyum',
+        selectedCvId: 1,
+        draftSubject: 'Konu',
+        draftBody: 'Gövde',
+        honestGaps: [],
+      }),
+      draftTailoredApplication: draftSpy,
+      reviewTailoredApplication: vi.fn(),
+    };
+    const app = createApp({
+      db,
+      storageDir: tmpDir,
+      geminiService,
+      tailoredPdfCompiler: { compileAndVerify: vi.fn() },
+    } as any);
+
+    const res = await request(app).post('/api/opportunities/manual-apply').send({
+      title: 'Backend Dev',
+      company: 'Orta A.Ş.',
+      rawText: 'Go developer, hibrit çalışma, mikroservis ve PostgreSQL deneyimi aranıyor.',
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.status).toBe('pending_approval');
+    expect(res.body.tailoringStatus).toBe('none');
+    expect(draftSpy).not.toHaveBeenCalled();
+  });
+
   it('falls back to pending_approval with quota_skipped and raw CV if Drafter hits QuotaExhaustedError, regenerates tailored PDF, serves it safely, and falls back to raw CV if tailored PDF is missing on approve', async () => {
     const tailoredPdf = path.join(tmpDir, 'tailored-cvs', 'opp-1-cv.pdf');
     fs.mkdirSync(path.dirname(tailoredPdf), { recursive: true });

@@ -497,6 +497,17 @@ export class AppDatabase {
     );
   }
 
+  /** Tailoring runs in memory too: after a restart 'generating' rows can never finish. */
+  failInterruptedTailoring(message: string): number {
+    return Number(
+      this.db
+        .prepare(
+          "UPDATE opportunities SET tailoring_status = 'failed', use_tailored_cv = 0, reviewer_notes = ? WHERE tailoring_status = 'generating'",
+        )
+        .run(message).changes,
+    );
+  }
+
   updateScanRun(
     id: number,
     patch: Partial<Pick<ScanRun, 'status' | 'discoveredCount' | 'processedCount' | 'errorMessage'>>,

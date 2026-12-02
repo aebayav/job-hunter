@@ -9,6 +9,9 @@ import { sanitizeAndInspectPosting } from '../security/postingGuard.js';
 import { ingestManualPosting } from './manualJobFetcher.js';
 import { filterJobsByLocation, splitKeywordQueries } from './locationFilter.js';
 
+/** Below this score the tailored CV is generated only on demand ("CV Yenile"). */
+export const AUTO_TAILOR_MIN_SCORE = 80;
+
 /** Matches the adapters' own default when the scan form leaves the limit empty. */
 const DEFAULT_JOB_SCAN_LIMIT = 25;
 import type {
@@ -606,7 +609,11 @@ export class ScanOrchestrator {
 
   private evaluateLater(opportunity: Opportunity, scanRunId?: number): boolean {
     if (this.evaluationInFlight.has(opportunity.id)) return false;
-    if (this.deps.sseHub.getSnapshot().quotaWarning) return false;
+    // Yalnızca kota bitti / CV-anahtar eksik uyarıları yeni değerlendirmeleri
+    // durdurur. Tek bir geçici hata (ör. 503 "high demand") eskiden bu uyarıyı
+    // doldurup sonraki tüm firmaları "Puanlanmadı"da bırakıyordu.
+    const warning = this.deps.sseHub.getSnapshot().quotaWarning;
+    if (warning === QUOTA_WARNING_MESSAGE || warning === EVALUATION_PREREQUISITES_WARNING) return false;
 
     this.evaluationInFlight.add(opportunity.id);
     void this.evaluateAndStore(opportunity.id, scanRunId)
@@ -667,8 +674,11 @@ export class ScanOrchestrator {
         status: passesThreshold ? 'pending_approval' : 'below_threshold',
       });
 
+      // Terzi işi CV (2 ek Gemini isteği) yalnızca güçlü eşleşmelerde otomatik
+      // üretilir; diğerleri ham CV ile kuyruğa girer, "CV Yenile" ile istenirse üretilir.
       if (
         passesThreshold &&
+        result.score >= AUTO_TAILOR_MIN_SCORE &&
         typeof (geminiService as Partial<GeminiService>).draftTailoredApplication === 'function' &&
         typeof (geminiService as Partial<GeminiService>).reviewTailoredApplication === 'function' &&
         this.deps.tailoredPdfCompiler

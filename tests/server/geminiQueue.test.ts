@@ -41,6 +41,38 @@ describe('RateLimitQueue & GeminiService', () => {
     expect(attempts).toBe(2);
   });
 
+  it('retries 503 "high demand" errors with backoff instead of failing (not a quota error)', async () => {
+    // Gerçek hata: {"error":{"code":503,"message":"This model is currently experiencing high demand..."}}
+    const queue = new RateLimitQueue({ rpmLimit: 60, sleepFn: async () => {} });
+    let attempts = 0;
+    const result = await queue.enqueue(async () => {
+      attempts++;
+      if (attempts < 3) {
+        throw new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}');
+      }
+      return 'ok';
+    });
+    expect(result).toBe('ok');
+    expect(attempts).toBe(3);
+  });
+
+  it('gives up on persistent 503s with the original error, not QuotaExhaustedError', async () => {
+    const queue = new RateLimitQueue({ rpmLimit: 60, maxTransientRetries: 1, sleepFn: async () => {} });
+    const result = queue.enqueue(async () => {
+      throw Object.assign(new Error('UNAVAILABLE'), { status: 503 });
+    });
+    await expect(result).rejects.toThrow('UNAVAILABLE');
+    await expect(result).rejects.not.toBeInstanceOf(QuotaExhaustedError);
+  });
+
+  it('times out a hanging request so the next queued call still runs', async () => {
+    const queue = new RateLimitQueue({ rpmLimit: 600, maxTransientRetries: 0, requestTimeoutMs: 20, sleepFn: async () => {} });
+    const hanging = queue.enqueue(() => new Promise<string>(() => undefined));
+    const next = queue.enqueue(async () => 'sonraki');
+    await expect(hanging).rejects.toThrow('zaman aşımı');
+    await expect(next).resolves.toBe('sonraki');
+  });
+
   it('throws QuotaExhaustedError when the error message indicates exhausted quota', async () => {
     const originalError = new Error('RESOURCE_EXHAUSTED: quota exceeded');
     const queue = new RateLimitQueue({ rpmLimit: 60, maxRetries: 1, sleepFn: async () => {} });

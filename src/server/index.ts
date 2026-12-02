@@ -22,6 +22,7 @@ fs.mkdirSync(browserProfileDir, { recursive: true });
 const db = new AppDatabase(path.join(dataDir, 'job-hunter.sqlite'));
 seedTechnoparksIfEmpty(db);
 db.failInterruptedScanRuns('Sunucu yeniden başlatıldığı için tarama yarıda kaldı.');
+db.failInterruptedTailoring('Sunucu yeniden başlatıldığı için terzi işi CV yarıda kaldı; "Terzi İşi CV Yenile" ile yeniden üretebilirsiniz.');
 
 // Owned here (not inside createApp) so the process shutdown hooks below can
 // close the lazy headless Chromium that compiled the tailored CVs.
