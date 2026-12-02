@@ -6,6 +6,7 @@ import type {
   Opportunity,
   ScanRun,
   TechnoparkSeed,
+  UpskillReport,
 } from '../../shared/types.js';
 
 /** Draft fields the approval UI can edit on an opportunity. */
@@ -13,13 +14,22 @@ export interface OpportunityDraftInput {
   draftSubject: string;
   draftBody: string;
   selectedCvId: number | null;
+  useTailoredCv?: boolean;
 }
 
 export interface JobsScanParams {
-  platform: 'linkedin' | 'kariyernet' | 'both';
+  platform: 'linkedin' | 'kariyernet' | 'youthall' | 'both' | 'all';
   keywords: string;
   location: string;
   limit?: number;
+}
+
+export interface ManualApplyInput {
+  url?: string;
+  rawText?: string;
+  title?: string;
+  company?: string;
+  city?: string;
 }
 
 export interface TeknokentScanParams {
@@ -91,6 +101,10 @@ export function saveProfile(profile: CandidateProfile): Promise<CandidateProfile
   return request<CandidateProfile>('/api/profile', jsonInit('PUT', profile));
 }
 
+export function bootstrapProfileFromCvs(): Promise<CandidateProfile> {
+  return request<CandidateProfile>('/api/profile/bootstrap-from-cvs', jsonInit('POST', {}));
+}
+
 export function getSettings(): Promise<AppSettings> {
   return request<AppSettings>('/api/settings');
 }
@@ -128,12 +142,36 @@ export function startTeknokentScan(params: TeknokentScanParams): Promise<ScanRun
   return request<ScanRun[]>('/api/scans/teknokent', jsonInit('POST', params));
 }
 
+export function submitManualApply(input: ManualApplyInput): Promise<Opportunity> {
+  return request<Opportunity>('/api/opportunities/manual-apply', jsonInit('POST', input));
+}
+
 export function listOpportunities(): Promise<Opportunity[]> {
   return request<Opportunity[]>('/api/opportunities');
 }
 
 export function updateOpportunityDraft(id: number, draft: OpportunityDraftInput): Promise<Opportunity> {
   return request<Opportunity>(`/api/opportunities/${id}`, jsonInit('PATCH', draft));
+}
+
+export function regenerateOpportunityCv(id: number): Promise<Opportunity> {
+  return request<Opportunity>(`/api/opportunities/${id}/regenerate-cv`, jsonInit('POST', {}));
+}
+
+export function generateInterviewPrep(id: number): Promise<Opportunity> {
+  return request<Opportunity>(`/api/opportunities/${id}/interview-prep`, jsonInit('POST', {}));
+}
+
+export function getLatestUpskillReport(): Promise<UpskillReport | null> {
+  return request<UpskillReport | null>('/api/upskill/latest');
+}
+
+export function analyzeUpskill(): Promise<UpskillReport> {
+  return request<UpskillReport>('/api/upskill/analyze', jsonInit('POST', {}));
+}
+
+export function getTailoredCvPdfUrl(id: number): string {
+  return `/api/opportunities/${id}/tailored-cv.pdf`;
 }
 
 export function approveOpportunity(id: number): Promise<Opportunity> {

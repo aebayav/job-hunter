@@ -13,6 +13,10 @@ const EMPTY_PROFILE: CandidateProfile = {
   salaryExpectation: '',
   experienceSummary: '',
   notes: '',
+  languages: '',
+  militaryStatus: '',
+  dealBreakers: '',
+  starExamples: '',
 };
 
 const PROFILE_TEXT_FIELDS: { key: keyof CandidateProfile; label: string; placeholder?: string }[] = [
@@ -23,6 +27,9 @@ const PROFILE_TEXT_FIELDS: { key: keyof CandidateProfile; label: string; placeho
   { key: 'experienceYears', label: 'Deneyim Yılı', placeholder: 'ör. 6' },
   { key: 'salaryExpectation', label: 'Maaş Beklentisi', placeholder: 'ör. 95000 TL' },
   { key: 'workPreference', label: 'Çalışma Tercihi', placeholder: 'ör. Hibrit / Uzaktan' },
+  { key: 'militaryStatus', label: 'Askerlik Durumu', placeholder: 'ör. Tamamlandı / Muaf / Tecilli' },
+  { key: 'languages', label: 'Diller ve Seviyeleri', placeholder: 'ör. Türkçe (Anadil), İngilizce (C1)' },
+  { key: 'dealBreakers', label: 'Kırmızı Çizgiler (Deal-breakers)', placeholder: 'ör. 5 gün ofis yok, vardiya yok' },
   { key: 'linkedinUrl', label: 'LinkedIn adresi', placeholder: 'https://linkedin.com/in/…' },
   { key: 'githubUrl', label: 'GitHub adresi', placeholder: 'https://github.com/…' },
 ];
@@ -40,9 +47,17 @@ interface CvProfileViewProps {
   onUploadCv: (files: File[], label: string, isDefault: boolean) => Promise<unknown> | unknown;
   onDeleteCv: (id: number) => Promise<unknown> | unknown;
   onSaveProfile: (profile: CandidateProfile) => Promise<unknown> | unknown;
+  onBootstrapProfile?: () => Promise<CandidateProfile> | CandidateProfile;
 }
 
-export function CvProfileView({ cvs, profile, onUploadCv, onDeleteCv, onSaveProfile }: CvProfileViewProps) {
+export function CvProfileView({
+  cvs,
+  profile,
+  onUploadCv,
+  onDeleteCv,
+  onSaveProfile,
+  onBootstrapProfile,
+}: CvProfileViewProps) {
   const [label, setLabel] = useState('');
   const [isDefault, setIsDefault] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
@@ -53,10 +68,11 @@ export function CvProfileView({ cvs, profile, onUploadCv, onDeleteCv, onSaveProf
 
   const [form, setForm] = useState<CandidateProfile>(profile ?? EMPTY_PROFILE);
   const [profileBusy, setProfileBusy] = useState(false);
+  const [bootstrapBusy, setBootstrapBusy] = useState(false);
   const [profileFeedback, setProfileFeedback] = useState<Feedback | null>(null);
 
   useEffect(() => {
-    if (profile) setForm(profile);
+    if (profile) setForm({ ...EMPTY_PROFILE, ...profile });
   }, [profile]);
 
   useEffect(() => {
@@ -97,6 +113,23 @@ export function CvProfileView({ cvs, profile, onUploadCv, onDeleteCv, onSaveProf
     );
   };
 
+  const bootstrapProfile = (): void => {
+    if (!onBootstrapProfile || bootstrapBusy) return;
+    setBootstrapBusy(true);
+    setProfileFeedback(null);
+    Promise.resolve(onBootstrapProfile()).then(
+      (updated) => {
+        setBootstrapBusy(false);
+        setForm({ ...EMPTY_PROFILE, ...updated });
+        setProfileFeedback({ kind: 'ok', text: "Yüklü CV'lerden profil ve STAR örnekleri dolduruldu" });
+      },
+      (error: unknown) => {
+        setBootstrapBusy(false);
+        setProfileFeedback({ kind: 'error', text: errorText(error) });
+      },
+    );
+  };
+
   const saveProfile = (): void => {
     if (profileBusy) return;
     setProfileBusy(true);
@@ -117,7 +150,9 @@ export function CvProfileView({ cvs, profile, onUploadCv, onDeleteCv, onSaveProf
     <div className="view">
       <div className="view-inner">
         <h1 className="view-title">CV&apos;ler &amp; Profil</h1>
-        <p className="view-subtitle">Gemini değerlendirmeleri ve başvuru formları bu bilgileri kullanır</p>
+        <p className="view-subtitle">
+          5 boyutlu puanlama, dil kapısı, terzi işi CV derleyici ve mülakat hazırlığı bu bilgileri gerçeklik kaynağı olarak kullanır
+        </p>
 
         <section className="form-section">
           <h2 className="form-section-title">CV yükle</h2>
@@ -203,7 +238,19 @@ export function CvProfileView({ cvs, profile, onUploadCv, onDeleteCv, onSaveProf
         </section>
 
         <section className="form-section">
-          <h2 className="form-section-title">Aday bilgi kartı</h2>
+          <div className="section-head-row">
+            <h2 className="form-section-title">Aday bilgi kartı</h2>
+            {onBootstrapProfile && (
+              <button
+                type="button"
+                className="btn btn-quiet btn-compact"
+                onClick={bootstrapProfile}
+                disabled={bootstrapBusy || cvs.length === 0}
+              >
+                {bootstrapBusy ? 'Çıkarılıyor…' : "CV'lerden Otomatik Doldur"}
+              </button>
+            )}
+          </div>
           <div className="field-row">
             {PROFILE_TEXT_FIELDS.map((field) => (
               <div key={field.key} className="field">
@@ -230,6 +277,19 @@ export function CvProfileView({ cvs, profile, onUploadCv, onDeleteCv, onSaveProf
               rows={3}
               value={form.experienceSummary}
               onChange={(event) => setForm((prev) => ({ ...prev, experienceSummary: event.target.value }))}
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="profile-starExamples">
+              STAR başarı hikayeleri (mülakat hazırlığı için)
+            </label>
+            <textarea
+              id="profile-starExamples"
+              className="input textarea textarea-compact"
+              rows={4}
+              value={form.starExamples}
+              placeholder="ör. S: Ödeme servisinde gecikme T: Kuyruk geçişi A: Go + Kafka R: %60 iyileşme"
+              onChange={(event) => setForm((prev) => ({ ...prev, starExamples: event.target.value }))}
             />
           </div>
           <div className="field">

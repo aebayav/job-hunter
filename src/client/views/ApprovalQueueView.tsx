@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { CvRecord, Opportunity, OpportunityStatus } from '../../shared/types.js';
+import type { CvRecord, FitBreakdown, Opportunity, OpportunityStatus, OpportunityType } from '../../shared/types.js';
+import { getTailoredCvPdfUrl } from '../api/client.js';
 
-/** Draft fields editable in the detail pane before approving. */
 export interface OpportunityDraft {
   draftSubject: string;
   draftBody: string;
   selectedCvId: number | null;
+  useTailoredCv?: boolean;
 }
 
 type QueueFilter = 'approval' | 'formReview' | 'lowMatch' | 'history';
@@ -29,7 +30,7 @@ const FILTER_STATUSES: Record<QueueFilter, OpportunityStatus[]> = {
 const EMPTY_TEXT: Record<QueueFilter, { title: string; hint: string }> = {
   approval: {
     title: 'Onay bekleyen kayıt yok',
-    hint: 'Tarama Başlat ekranından yeni ilanlar ve teknokent firmaları tarayın',
+    hint: 'Tarama Başlat ekranından yeni ilanlar tarayın veya tekil ilan yapıştırın',
   },
   formReview: {
     title: 'Form kontrolü bekleyen başvuru yok',
@@ -37,7 +38,7 @@ const EMPTY_TEXT: Record<QueueFilter, { title: string; hint: string }> = {
   },
   lowMatch: {
     title: 'Düşük uyumlu kayıt yok',
-    hint: 'Eşik puanın altında kalan ilanlar burada arşivlenir',
+    hint: 'Eşik puanın veya kırmızı çizgilerin altında kalan kayıtlar burada arşivlenir',
   },
   history: {
     title: 'Geçmiş kayıt yok',
@@ -45,7 +46,7 @@ const EMPTY_TEXT: Record<QueueFilter, { title: string; hint: string }> = {
   },
 };
 
-type PendingKind = 'approve' | 'reject' | 'confirm';
+type PendingKind = 'approve' | 'reject' | 'confirm' | 'regen';
 
 interface ApprovalQueueViewProps {
   opportunities: Opportunity[];
@@ -54,12 +55,30 @@ interface ApprovalQueueViewProps {
   onApprove: (id: number, draft: OpportunityDraft) => void | Promise<void>;
   onConfirmSubmit: (id: number) => void | Promise<void>;
   onReject: (id: number) => void | Promise<void>;
+  onRegenerateCv?: (id: number) => void | Promise<unknown>;
+  onOpenCoach?: (id: number) => void;
 }
 
 const isThenable = (value: unknown): value is Promise<unknown> =>
   typeof value === 'object' && value !== null && typeof (value as Promise<unknown>).then === 'function';
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+function platformLabel(type: OpportunityType): string {
+  if (type === 'job_linkedin') return 'LinkedIn';
+  if (type === 'job_kariyernet') return 'Kariyer.net';
+  if (type === 'job_youthall') return 'Youthall';
+  if (type === 'manual_job') return 'Tekil İlan';
+  return 'Teknokent';
+}
+
+const FIT_DIMS: { key: keyof Pick<FitBreakdown, 'technicalSkills' | 'experienceMatch' | 'workModeLocation' | 'languageGateScore' | 'trMarketFit'>; label: string }[] = [
+  { key: 'technicalSkills', label: 'Teknik beceri' },
+  { key: 'experienceMatch', label: 'Deneyim uyumu' },
+  { key: 'workModeLocation', label: 'Çalışma & konum' },
+  { key: 'languageGateScore', label: 'Dil kapısı' },
+  { key: 'trMarketFit', label: 'Türkiye koşulları' },
+];
 
 function badgesFor(item: Opportunity): ReactNode[] {
   const badges: ReactNode[] = [];
@@ -72,7 +91,7 @@ function badgesFor(item: Opportunity): ReactNode[] {
   } else {
     badges.push(
       <span key="platform" className="badge badge-platform">
-        {item.type === 'job_linkedin' ? 'LinkedIn' : 'Kariyer.net'}
+        {platformLabel(item.type)}
       </span>,
     );
     if (item.status === 'waiting_form_review') {
@@ -94,6 +113,20 @@ function badgesFor(item: Opportunity): ReactNode[] {
         </span>,
       );
     }
+  }
+  if (item.tailoringStatus === 'ready') {
+    badges.push(
+      <span key="tailored" className="badge badge-easy">
+        Terzi CV
+      </span>,
+    );
+  }
+  if (item.fitBreakdown?.languageGateStatus === 'flag') {
+    badges.push(
+      <span key="langflag" className="badge badge-form">
+        Dil uyarısı
+      </span>,
+    );
   }
   if (item.status === 'approved_executing') {
     badges.push(
@@ -126,6 +159,8 @@ export function ApprovalQueueView({
   onApprove,
   onConfirmSubmit,
   onReject,
+  onRegenerateCv,
+  onOpenCoach,
 }: ApprovalQueueViewProps) {
   const [filter, setFilter] = useState<QueueFilter>('approval');
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -155,6 +190,7 @@ export function ApprovalQueueView({
         draftSubject: edits[current.id]?.draftSubject ?? current.draftSubject,
         draftBody: edits[current.id]?.draftBody ?? current.draftBody,
         selectedCvId: edits[current.id]?.selectedCvId ?? current.selectedCvId,
+        useTailoredCv: edits[current.id]?.useTailoredCv ?? Boolean(current.useTailoredCv),
       }
     : null;
 
@@ -166,8 +202,6 @@ export function ApprovalQueueView({
     setEdits((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
   };
 
-  // Draft saves are best-effort autosaves; a rejection surfaces in the
-  // detail pane instead of disappearing (finding: silent failure).
   const persistDraft = (payload: OpportunityDraft): void => {
     if (!current) return;
     Promise.resolve(onSaveDraft(current.id, payload)).catch((error: unknown) => {
@@ -180,7 +214,6 @@ export function ApprovalQueueView({
     persistDraft(draft);
   };
 
-  // j / k and arrow keys move through the list; never while typing in a field.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       const target = event.target as HTMLElement | null;
@@ -201,8 +234,6 @@ export function ApprovalQueueView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [visible, current]);
 
-  // Runs an action while keeping the button busy for async callbacks; a
-  // synchronous callback resolves inside the same event so no stray state is left.
   const runAction = (kind: PendingKind, fn: () => unknown): void => {
     if (!current) return;
     setActionError(null);
@@ -243,12 +274,22 @@ export function ApprovalQueueView({
     runAction('reject', () => onReject(current.id));
   };
 
+  const handleRegenerate = (): void => {
+    if (!current || !onRegenerateCv) return;
+    runAction('regen', () => onRegenerateCv(current.id));
+  };
+
   const primaryLabel = (): string => {
     if (pendingKind === 'approve') return current?.type === 'teknokent_email' ? 'Gönderiliyor…' : 'Başvuruluyor…';
     if (pendingKind === 'confirm') return 'Tamamlanıyor…';
     if (current?.type === 'teknokent_email') return 'Onayla & Gönder';
     return 'Onayla & Başvur';
   };
+
+  const guardWarnings = current?.guardWarnings ?? [];
+  const fit = current?.fitBreakdown ?? null;
+  const ats = current?.atsReport ?? null;
+  const hasTailoredPdf = current?.tailoringStatus === 'ready' && Boolean(current?.tailoredCvPath);
 
   return (
     <div className="queue">
@@ -318,17 +359,68 @@ export function ApprovalQueueView({
                   <p className="detail-meta">
                     {current.company}
                     {current.city ? ` · ${current.city}` : ''}
+                    {fit && ` · Dil: ${fit.detectedLanguage === 'en' ? 'İngilizce' : 'Türkçe'}`}
                   </p>
                   {current.recipientEmail && <p className="detail-recipient">Kime: {current.recipientEmail}</p>}
-                  <a className="detail-link" href={current.sourceUrl} target="_blank" rel="noreferrer">
-                    {current.type === 'teknokent_email' ? 'Firma sitesini aç' : 'İlanı aç'}
-                  </a>
+                  <div className="detail-links">
+                    {current.sourceUrl.startsWith('http') && (
+                      <a className="detail-link" href={current.sourceUrl} target="_blank" rel="noreferrer">
+                        {current.type === 'teknokent_email' ? 'Firma sitesini aç' : 'İlanı aç'}
+                      </a>
+                    )}
+                    {onOpenCoach && (
+                      <button
+                        type="button"
+                        className="detail-link detail-link-btn"
+                        onClick={() => onOpenCoach(current.id)}
+                      >
+                        Mülakata hazırlan
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="detail-score">
                   <span className="detail-score-num">{current.score ?? '—'}</span>
                   <span className="detail-score-label">uyum puanı</span>
                 </div>
               </header>
+
+              {guardWarnings.length > 0 && (
+                <div className="guard-banner" role="note">
+                  <span className="guard-banner-title">Güvenlik kapısı:</span>{' '}
+                  {guardWarnings.join(' · ')}
+                </div>
+              )}
+
+              {fit && (
+                <section className="detail-section">
+                  <h3 className="detail-label">5 boyutlu uyum analizi</h3>
+                  <div className="fit-grid">
+                    {FIT_DIMS.map((dim) => {
+                      const val = Math.max(0, Math.min(100, Math.round(fit[dim.key])));
+                      return (
+                        <div key={dim.key} className="fit-row">
+                          <span className="fit-row-label">{dim.label}</span>
+                          <span className="fit-bar-track">
+                            <span className="fit-bar-fill" style={{ width: `${val}%` }} />
+                          </span>
+                          <span className="fit-row-num">{val}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {fit.languageGateStatus !== 'pass' && fit.languageGateNote && (
+                    <p className="detail-subnote detail-subnote-warn">
+                      Dil kapısı ({fit.languageGateStatus === 'flag' ? 'uyarı' : 'engel'}): {fit.languageGateNote}
+                    </p>
+                  )}
+                  {fit.dealBreakerTriggered && fit.dealBreakerReason && (
+                    <p className="detail-subnote detail-subnote-danger">
+                      Kırmızı çizgi: {fit.dealBreakerReason}
+                    </p>
+                  )}
+                </section>
+              )}
 
               {current.reasoning && (
                 <section className="detail-section">
@@ -337,9 +429,77 @@ export function ApprovalQueueView({
                 </section>
               )}
 
+              {(hasTailoredPdf || current.tailoringStatus === 'quota_skipped' || current.tailoringStatus === 'failed' || onRegenerateCv) && (
+                <section className="detail-section">
+                  <h3 className="detail-label">Terzi işi CV &amp; ATS kontrolü</h3>
+                  <div className="tailored-card">
+                    <div className="tailored-card-head">
+                      <div className="tailored-badges">
+                        {ats && (
+                          <>
+                            <span className="badge badge-hr">%{ats.coveragePercent} ATS</span>
+                            <span className="badge badge-muted">{ats.pageCount} sayfa</span>
+                            {!ats.contactLayerOk && (
+                              <span className="badge badge-danger">İletişim metin katmanı eksik</span>
+                            )}
+                          </>
+                        )}
+                        {current.tailoringStatus === 'quota_skipped' && (
+                          <span className="badge badge-form">Kota nedeniyle atlandı (ham CV seçili)</span>
+                        )}
+                        {current.tailoringStatus === 'generating' && (
+                          <span className="badge badge-muted">Terzi işi CV üretiliyor…</span>
+                        )}
+                      </div>
+                      <div className="tailored-actions">
+                        {hasTailoredPdf && (
+                          <a
+                            className="btn btn-quiet btn-compact"
+                            href={getTailoredCvPdfUrl(current.id)}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            PDF&apos;i Gör
+                          </a>
+                        )}
+                        {onRegenerateCv && (
+                          <button
+                            type="button"
+                            className="btn btn-quiet btn-compact"
+                            onClick={handleRegenerate}
+                            disabled={busy || executing}
+                          >
+                            {pendingKind === 'regen' ? 'Üretiliyor…' : 'CV Yenile'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {current.reviewerNotes && (
+                      <p className="tailored-reviewer">Eleştirmen notu: {current.reviewerNotes}</p>
+                    )}
+
+                    {ats && ats.honestGaps.length > 0 && (
+                      <div className="gap-row">
+                        <span className="gap-row-label">Dürüst boşluklar (uydurulmadı):</span>
+                        <div className="gap-chips">
+                          {ats.honestGaps.map((gap) => (
+                            <span key={gap} className="badge badge-muted">
+                              {gap}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </section>
+              )}
+
               {current.rawDescription && (
                 <section className="detail-section">
-                  <h3 className="detail-label">{current.type === 'teknokent_email' ? 'Firma bilgisi' : 'İlan açıklaması'}</h3>
+                  <h3 className="detail-label">
+                    {current.type === 'teknokent_email' ? 'Firma bilgisi' : 'İlan açıklaması'}
+                  </h3>
                   <p className="detail-description">{current.rawDescription}</p>
                 </section>
               )}
@@ -398,32 +558,70 @@ export function ApprovalQueueView({
                       onBlur={saveDraft}
                     />
                   </div>
-                  <div className="field">
-                    <label className="field-label" htmlFor="draft-cv">
-                      CV
-                    </label>
-                    <select
-                      id="draft-cv"
-                      className="input"
-                      value={draft.selectedCvId ?? ''}
-                      onChange={(event) => {
-                        const value = event.target.value;
-                        const selectedCvId = value === '' ? null : Number(value);
-                        editDraft(current.id, { selectedCvId });
-                        persistDraft({ ...draft, selectedCvId });
-                      }}
-                    >
-                      <option value="">CV seçin</option>
-                      {cvs.map((cv) => (
-                        <option key={cv.id} value={cv.id}>
-                          {cv.label}
-                        </option>
-                      ))}
-                    </select>
-                    {cvs.length === 0 && (
-                      <p className="field-hint">Başvuru için önce CV&apos;ler &amp; Profil ekranından bir CV yükleyin</p>
-                    )}
-                  </div>
+
+                  {hasTailoredPdf && (
+                    <div className="field">
+                      <span className="field-label">Gönderilecek CV modu</span>
+                      <div className="checkbox-row">
+                        <label className="checkbox-item">
+                          <input
+                            type="radio"
+                            name={`cv-mode-${current.id}`}
+                            checked={draft.useTailoredCv === true}
+                            onChange={() => {
+                              const next = { ...draft, useTailoredCv: true };
+                              editDraft(current.id, { useTailoredCv: true });
+                              persistDraft(next);
+                            }}
+                          />
+                          Bu ilana özel üretilen Terzi İşi PDF CV
+                        </label>
+                        <label className="checkbox-item">
+                          <input
+                            type="radio"
+                            name={`cv-mode-${current.id}`}
+                            checked={draft.useTailoredCv === false}
+                            onChange={() => {
+                              const next = { ...draft, useTailoredCv: false };
+                              editDraft(current.id, { useTailoredCv: false });
+                              persistDraft(next);
+                            }}
+                          />
+                          Yüklü ham PDF CV
+                        </label>
+                      </div>
+                    </div>
+                  )}
+
+                  {(!hasTailoredPdf || draft.useTailoredCv === false) && (
+                    <div className="field">
+                      <label className="field-label" htmlFor="draft-cv">
+                        CV
+                      </label>
+                      <select
+                        id="draft-cv"
+                        className="input"
+                        value={draft.selectedCvId ?? ''}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          const selectedCvId = value === '' ? null : Number(value);
+                          editDraft(current.id, { selectedCvId });
+                          persistDraft({ ...draft, selectedCvId });
+                        }}
+                      >
+                        <option value="">CV seçin</option>
+                        {cvs.map((cv) => (
+                          <option key={cv.id} value={cv.id}>
+                            {cv.label}
+                          </option>
+                        ))}
+                      </select>
+                      {cvs.length === 0 && (
+                        <p className="field-hint">Başvuru için önce CV&apos;ler &amp; Profil ekranından bir CV yükleyin</p>
+                      )}
+                    </div>
+                  )}
+
                   <div className="field">
                     <label className="field-label" htmlFor="draft-body">
                       Ön yazı
@@ -442,13 +640,17 @@ export function ApprovalQueueView({
 
               {current.status === 'below_threshold' && (
                 <section className="detail-section">
-                  <p className="detail-note">Bu kayıt eşik puanın altında kaldı; ayarlardaki eşiği düşürerek yeniden değerlendirebilirsiniz</p>
+                  <p className="detail-note">
+                    Bu kayıt eşik puanın veya kırmızı çizgi filtresinin altında kaldı
+                  </p>
                 </section>
               )}
 
               {current.status === 'approved_executing' && (
                 <section className="detail-section">
-                  <p className="detail-note">Onay işlemi şu anda yürütülüyor; e-posta gönderiliyor veya başvuru formu dolduruluyor</p>
+                  <p className="detail-note">
+                    Onay işlemi şu anda yürütülüyor; e-posta gönderiliyor veya başvuru formu dolduruluyor
+                  </p>
                 </section>
               )}
 
@@ -474,7 +676,12 @@ export function ApprovalQueueView({
                   ) : (
                     current.status !== 'below_threshold' &&
                     draft && (
-                      <button type="button" className="btn btn-primary" onClick={handleApprove} disabled={busy || executing}>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={handleApprove}
+                        disabled={busy || executing}
+                      >
                         {executing ? 'Onay İşlemi Sürüyor…' : primaryLabel()}
                       </button>
                     )

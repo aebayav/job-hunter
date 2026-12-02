@@ -1,14 +1,21 @@
-# Job Hunter
+# Job Hunter (Türkiye `ai-job-search` Birleşik Sürüm)
 
-Job Hunter, tamamen yerel çalışan, insan onaylı bir iş arama ve Türk teknokent İK ulaşım aracıdır. LinkedIn ve Kariyer.net ilanlarını kalıcı bir Playwright tarayıcı penceresinde tarar, teknokent firma rehberlerinden İK e-postaları toplar, her kaydı ücretsiz Gemini API ile CV'nize göre puanlar ve taslak hazırlar; hiçbir e-posta veya başvuru, siz Onay Kuyruğu'nda açıkça onaylamadan gönderilmez.
+Job Hunter, tamamen yerel çalışan, insan onaylı bir iş arama, terzi işi CV üretme ve Türk teknokent İK ulaşım aracıdır. **LinkedIn**, **Kariyer.net** ve **Youthall** ilanlarını kalıcı bir Playwright tarayıcı penceresinde tarar (veya dışarıda gördüğünüz tekil ilanı doğrudan alır), teknokent firma rehberlerinden İK e-postaları toplar ve `ai-job-search` metodolojisini Türkiye iş piyasası dinamikleriyle uygular:
+
+- **İlan Güvenlik Kapısı (`PostingGuard`):** İlan metnindeki gizli HTML bloklarını, görünmez Unicode/Tag karakterlerini ve yapay zeka yönlendirme (prompt-injection) girişimlerini Gemini görmeden temizler.
+- **5 Boyutlu Puanlama + Dil & Kırmızı Çizgi Kapısı:** Her ilanı *Teknik Beceri, Deneyim, Çalışma Şekli & Konum, Dil Kapısı (`TR` / `EN`) ve Türkiye Koşulları (askerlik, hibrit/ofis kırmızı çizgileri)* üzerinden değerlendirir.
+- **Peşin `Drafter → Reviewer → A4 PDF CV → ATS` Hattı:** Eşik puanını geçen her fırsat için (asla deneyim uydurmadan) ilanın dilinde terzi işi CV + Ön Yazı yazar, ikinci bir İşe Alım Yöneticisi Eleştirmeni geçişiyle cilalar, yerel LaTeX gerektirmeden `moderncv` A4 Print-CSS şablonunu PDF'e basar ve `unpdf` ile ATS anahtar kelime kapsamını doğrular.
+- **Mülakat & Gelişim (`CareerCoach`):** Başvurular için **STAR Mülakat Hazırlık Paketi** ve eksik beceriler için öncelikli **Öğrenme Planı (`/upskill`)** üretir.
+
+Hiçbir e-posta veya başvuru, siz **Onay Kuyruğu**'nda açıkça onaylamadan gönderilmez.
 
 ## İlk Kurulum
 
-1. **Gemini API anahtarı:** [Google AI Studio](https://aistudio.google.com/app/apikey) üzerinden ücretsiz bir anahtar alıp **Ayarlar** ekranına kaydedin (ücretsiz katman `gemini-2.5-flash` modeli ile çalışır; dakika/dakika RPM limiti Ayarlar'dan ayarlanabilir).
-2. **SMTP e-posta:** Gmail kullanıyorsanız hesabınız için bir [Uygulama Parolası](https://myaccount.google.com/apppasswords) oluşturun ve Ayarlar ekranındaki SMTP alanlarına girin (`smtp.gmail.com`, port `465`, kullanıcı adı, uygulama parolası). Göndermeden önce **"SMTP Bağlantısını Test Et"** ile doğrulayın.
-3. **En az bir CV:** **CV'ler & Profil** ekranından bir veya birden fazla PDF CV yükleyin (taranmış/görsel PDF'ler kabul edilmez; metin tabanlı olmalı) ve aday bilgilerinizi doldurun. CV'siz veya anahtarsız taramalar kayıtları değerlendirmeden bekletir.
+1. **Gemini API anahtarı:** [Google AI Studio](https://aistudio.google.com/app/apikey) üzerinden ücretsiz bir anahtar alıp **Promptlar & Ayarlar** ekranına kaydedin (`gemini-2.5-flash` varsayılan modeldir; RPM sınırı ve eşik puanı ayarlanabilir).
+2. **SMTP e-posta:** Gmail kullanıyorsanız hesabınız için bir [Uygulama Parolası](https://myaccount.google.com/apppasswords) oluşturup SMTP alanlarına girin (`smtp.gmail.com`, port `465`) ve **"SMTP Bağlantısını Test Et"** ile doğrulayın.
+3. **CV ve Otomatik Profil (`/setup`):** **CV'ler & Profil** ekranından PDF CV(ler)inizi yükleyin (taranmış/görsel olmayan metin tabanlı PDF), ardından **"CV'lerden Otomatik Doldur"** butonuyla diller, askerlik durumu ve STAR mülakat örneklerini tek tıkla doldurup kırmızı çizgilerinizi kaydedin.
 
-Tüm ayarlar `data/job-hunter.sqlite` veritabanında saklanır; `.env` dosyasına ihtiyaç yoktur.
+Tüm veriler yerel `data/job-hunter.sqlite` veritabanında ve `data/tailored-cvs/` klasöründe saklanır.
 
 ## Başlatma
 
@@ -26,16 +33,11 @@ npm.cmd run build
 npm.cmd start
 ```
 
-`npm.cmd start`, sunucuyu `http://localhost:3001` üzerinde başlatır ve derlenmiş arayüzü aynı adresten sunar (`dist/client` derlemeden sonra varsa otomatik servis edilir).
+`npm.cmd start`, sunucuyu ve derlenmiş arayüzü tek adresten (`http://localhost:3001`) sunar.
 
-## Playwright Tarayıcısı (İlk Açılış)
+## Playwright Tarayıcısı ve Onay Akışı
 
-Tarayıcı penceresi kalıcı bir profil (`data/browser-profile`) ile açılır; LinkedIn ve Kariyer.net girişlerini **siz** yaparsınız — uygulama hiçbir zaman CAPTCHA veya giriş duvarını aşmaya çalışmaz. Oturum/doğrulama gerekirse sistem **"Giriş / Doğrulama Bekleniyor"** durumunda durur ve siz düğmeye basana kadar bekler. Pencereyi kapatsanız bile bir sonraki işlemde otomatik olarak yeniden açılır.
+Tarayıcı penceresi kalıcı profil (`data/browser-profile`) ile açılır; LinkedIn ve Kariyer.net girişlerini doğrudan o pencerede siz yaparsınız (CAPTCHA veya giriş ekranlarında sistem otomatik duraklar).
 
-## Onay Akışı
-
-Hiçbir şey onaysız gönderilmez:
-
-1. **Onayla & Gönder / Onayla & Başvur** — Onay Kuyruğu'ndaki kaydı onaylarsınız; e-posta hemen gönderilir, site içi başvuru ise Playwright penceresinde otomatik doldurulur.
-2. **Form Kontrolü** — İşverene özel sorular çıkarsa başvuru son gönderimden önce durur; Gemini'ın doldurduğu yanıtları pencereden kontrol edip düzeltebilirsiniz.
-3. **Son Gönderimi Tamamla** — Yalnızca siz bastığınızda nihai gönderim yapılır ve kayıt "Tamamlandı" durumuna geçer.
+1. **Onayla & Gönder / Onayla & Başvur** — Varsayılan olarak üretilen **Terzi İşi PDF CV** seçilidir (`PDF'i Gör` ile önizleyebilir veya tek tıkla yüklü ham CV'nize geçebilirsiniz).
+2. **Form Kontrolü** — İşverene özel sorular çıkarsa başvuru son gönderimden önce duraklar; Gemini'nin doldurduğu yanıtları kontrol edip **"Son Gönderimi Tamamla"** dediğinizde başvuru biter.

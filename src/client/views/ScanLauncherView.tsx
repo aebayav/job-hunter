@@ -1,6 +1,11 @@
 import { useMemo, useState } from 'react';
-import type { ScanRun, TechnoparkSeed } from '../../shared/types.js';
-import type { JobsScanParams, TeknokentScanParams, TechnoparkInput } from '../api/client.js';
+import type { Opportunity, ScanRun, TechnoparkSeed } from '../../shared/types.js';
+import type {
+  JobsScanParams,
+  ManualApplyInput,
+  TeknokentScanParams,
+  TechnoparkInput,
+} from '../api/client.js';
 
 const PINNED_CITIES = ['Ankara', 'İstanbul', 'İzmir', 'Kocaeli', 'Bursa', 'Eskişehir'];
 
@@ -16,6 +21,7 @@ interface ScanLauncherViewProps {
   onStartJobsScan: (params: JobsScanParams) => Promise<ScanRun[]> | ScanRun[];
   onStartTeknokentScan: (params: TeknokentScanParams) => Promise<ScanRun[]> | ScanRun[];
   onAddTechnopark: (input: TechnoparkInput) => Promise<TechnoparkSeed> | TechnoparkSeed;
+  onManualApply?: (input: ManualApplyInput) => Promise<Opportunity> | Opportunity;
 }
 
 export function ScanLauncherView({
@@ -23,14 +29,25 @@ export function ScanLauncherView({
   onStartJobsScan,
   onStartTeknokentScan,
   onAddTechnopark,
+  onManualApply,
 }: ScanLauncherViewProps) {
   const [keywords, setKeywords] = useState('');
   const [location, setLocation] = useState('');
   const [limitText, setLimitText] = useState('20');
   const [useLinkedin, setUseLinkedin] = useState(true);
   const [useKariyernet, setUseKariyernet] = useState(true);
+  const [useYouthall, setUseYouthall] = useState(false);
   const [jobsBusy, setJobsBusy] = useState(false);
   const [jobsFeedback, setJobsFeedback] = useState<Feedback | null>(null);
+
+  // Manual /apply state
+  const [manualUrl, setManualUrl] = useState('');
+  const [manualTitle, setManualTitle] = useState('');
+  const [manualCompany, setManualCompany] = useState('');
+  const [manualCity, setManualCity] = useState('');
+  const [manualText, setManualText] = useState('');
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualFeedback, setManualFeedback] = useState<Feedback | null>(null);
 
   const cities = useMemo(() => {
     const seen = new Set<string>(PINNED_CITIES);
@@ -67,8 +84,11 @@ export function ScanLauncherView({
       setJobsFeedback({ kind: 'error', text: 'Anahtar kelime ve konum zorunludur' });
       return;
     }
-    const platform = useLinkedin && useKariyernet ? 'both' : useLinkedin ? 'linkedin' : useKariyernet ? 'kariyernet' : null;
-    if (!platform) {
+    const chosen: ('linkedin' | 'kariyernet' | 'youthall')[] = [];
+    if (useLinkedin) chosen.push('linkedin');
+    if (useKariyernet) chosen.push('kariyernet');
+    if (useYouthall) chosen.push('youthall');
+    if (chosen.length === 0) {
       setJobsFeedback({ kind: 'error', text: 'En az bir platform seçin' });
       return;
     }
@@ -77,26 +97,68 @@ export function ScanLauncherView({
       setJobsFeedback({ kind: 'error', text: 'İlan sınırı 1 veya üzeri bir tam sayı olmalıdır' });
       return;
     }
+    const limit = limitText.trim() === '' ? undefined : parsedLimit;
+
     setJobsBusy(true);
     setJobsFeedback(null);
-    Promise.resolve(
-      onStartJobsScan({
-        platform,
-        keywords: trimmedKeywords,
-        location: trimmedLocation,
-        limit: limitText.trim() === '' ? undefined : parsedLimit,
-      }),
-    ).then(
-      (runs) => {
+
+    const calls: Promise<ScanRun[]>[] =
+      chosen.length === 3
+        ? [Promise.resolve(onStartJobsScan({ platform: 'all', keywords: trimmedKeywords, location: trimmedLocation, limit }))]
+        : useLinkedin && useKariyernet && !useYouthall
+          ? [Promise.resolve(onStartJobsScan({ platform: 'both', keywords: trimmedKeywords, location: trimmedLocation, limit }))]
+          : chosen.map((p) =>
+              Promise.resolve(onStartJobsScan({ platform: p, keywords: trimmedKeywords, location: trimmedLocation, limit })),
+            );
+
+    Promise.all(calls).then(
+      (groups) => {
+        const total = groups.reduce((acc, g) => acc + g.length, 0);
         setJobsBusy(false);
         setJobsFeedback({
           kind: 'ok',
-          text: `${runs.length} tarama çalışması başlatıldı; ilerleme üst çubukta görünür`,
+          text: `${total} tarama çalışması başlatıldı; eşiği geçenler terzi işi CV üretilerek kuyruğa düşer`,
         });
       },
       (error: unknown) => {
         setJobsBusy(false);
         setJobsFeedback({ kind: 'error', text: errorText(error) });
+      },
+    );
+  };
+
+  const runManualApply = (): void => {
+    if (!onManualApply || manualBusy) return;
+    if (!manualUrl.trim() && !manualText.trim()) {
+      setManualFeedback({ kind: 'error', text: 'İlan bağlantısı veya ilan metninden en az birini girin' });
+      return;
+    }
+    setManualBusy(true);
+    setManualFeedback(null);
+    Promise.resolve(
+      onManualApply({
+        url: manualUrl.trim() || undefined,
+        rawText: manualText.trim() || undefined,
+        title: manualTitle.trim() || undefined,
+        company: manualCompany.trim() || undefined,
+        city: manualCity.trim() || undefined,
+      }),
+    ).then(
+      (opp) => {
+        setManualBusy(false);
+        const stateNote =
+          opp.status === 'below_threshold'
+            ? `Düşük Uyum arşivine ayrıldı (${opp.score ?? '—'} puan)`
+            : `Onay Kuyruğu'na eklendi (${opp.score ?? '—'} puan${opp.tailoringStatus === 'ready' ? ', terzi işi PDF CV hazır' : ''})`;
+        setManualFeedback({ kind: 'ok', text: `${opp.title} — ${stateNote}` });
+        setManualUrl('');
+        setManualTitle('');
+        setManualCompany('');
+        setManualText('');
+      },
+      (error: unknown) => {
+        setManualBusy(false);
+        setManualFeedback({ kind: 'error', text: errorText(error) });
       },
     );
   };
@@ -131,7 +193,10 @@ export function ScanLauncherView({
     ).then(
       () => {
         setTechBusy(false);
-        setTechFeedback({ kind: 'ok', text: 'Teknokent taraması başlatıldı; firmalar bulundukça kuyruğa düşer' });
+        setTechFeedback({
+          kind: 'ok',
+          text: 'Teknokent taraması başlatıldı; eşiği geçen firmalar terzi işi CV ile kuyruğa düşer',
+        });
       },
       (error: unknown) => {
         setTechBusy(false);
@@ -173,7 +238,9 @@ export function ScanLauncherView({
     <div className="view">
       <div className="view-inner">
         <h1 className="view-title">Tarama Başlat</h1>
-        <p className="view-subtitle">Taramalar bulduklarını Gemini ile puanlayıp onay kuyruğuna aktarır</p>
+        <p className="view-subtitle">
+          Taramalar 5 boyutlu uyum ve dil kapısını geçen kayıtlar için peşinen terzi işi PDF CV derleyip onay kuyruğuna aktarır
+        </p>
 
         <section className="form-section">
           <h2 className="form-section-title">İş ilanı taraması</h2>
@@ -235,6 +302,14 @@ export function ScanLauncherView({
                 />
                 Kariyer.net
               </label>
+              <label className="checkbox-item">
+                <input
+                  type="checkbox"
+                  checked={useYouthall}
+                  onChange={(event) => setUseYouthall(event.target.checked)}
+                />
+                Youthall
+              </label>
             </div>
           </div>
           <div className="form-actions">
@@ -248,6 +323,88 @@ export function ScanLauncherView({
             </p>
           )}
         </section>
+
+        {onManualApply && (
+          <section className="form-section">
+            <h2 className="form-section-title">Tekil ilan değerlendir ve CV üret</h2>
+            <p className="field-hint" style={{ marginBottom: '16px' }}>
+              Herhangi bir sitede gördüğünüz ilanın bağlantısını veya metnini yapıştırın; sistem puanlar ve eşiği geçerse terzi işi PDF CV + ön yazı hazırlar
+            </p>
+            <div className="field">
+              <label className="field-label" htmlFor="manual-url">
+                İlan bağlantısı (isteğe bağlı)
+              </label>
+              <input
+                id="manual-url"
+                className="input"
+                value={manualUrl}
+                placeholder="https://…"
+                onChange={(e) => setManualUrl(e.target.value)}
+              />
+            </div>
+            <div className="field-row">
+              <div className="field">
+                <label className="field-label" htmlFor="manual-title">
+                  Pozisyon başlığı (isteğe bağlı)
+                </label>
+                <input
+                  id="manual-title"
+                  className="input"
+                  value={manualTitle}
+                  placeholder="ör. Senior Backend Engineer"
+                  onChange={(e) => setManualTitle(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="manual-company">
+                  Şirket / Şehir (isteğe bağlı)
+                </label>
+                <input
+                  id="manual-company"
+                  className="input"
+                  value={manualCompany}
+                  placeholder="ör. Acme Teknoloji"
+                  onChange={(e) => setManualCompany(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="manual-city">
+                Şehir (isteğe bağlı)
+              </label>
+              <input
+                id="manual-city"
+                className="input"
+                value={manualCity}
+                placeholder="ör. İstanbul / Uzaktan"
+                onChange={(e) => setManualCity(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="manual-text">
+                İlan metni (sayfa korumalıysa doğrudan yapıştırın)
+              </label>
+              <textarea
+                id="manual-text"
+                className="input textarea textarea-compact"
+                rows={5}
+                value={manualText}
+                placeholder="İlan açıklamasını buraya yapıştırın…"
+                onChange={(e) => setManualText(e.target.value)}
+              />
+            </div>
+            <div className="form-actions">
+              <button type="button" className="btn btn-primary" onClick={runManualApply} disabled={manualBusy}>
+                {manualBusy ? 'Değerlendiriliyor ve CV Derleniyor…' : 'İlanı Değerlendir & CV Hazırla'}
+              </button>
+            </div>
+            {manualFeedback && (
+              <p className={`feedback feedback-${manualFeedback.kind}`} role="status">
+                {manualFeedback.text}
+              </p>
+            )}
+          </section>
+        )}
 
         <section className="form-section">
           <h2 className="form-section-title">Teknokent taraması</h2>

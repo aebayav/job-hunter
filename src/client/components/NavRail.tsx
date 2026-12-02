@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-export type ViewId = 'queue' | 'scan' | 'cvs' | 'settings';
+export type ViewId = 'queue' | 'scan' | 'cvs' | 'coach' | 'settings';
 
 interface NavItem {
   id: ViewId;
@@ -54,6 +54,16 @@ const ITEMS: NavItem[] = [
         <polyline points="14 2 14 8 20 8" />
         <line x1="16" y1="13" x2="8" y2="13" />
         <line x1="16" y1="17" x2="8" y2="17" />
+      </svg>
+    ),
+  },
+  {
+    id: 'coach',
+    label: 'Mülakat & Gelişim',
+    icon: (
+      <svg {...iconProps}>
+        <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+        <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
       </svg>
     ),
   },

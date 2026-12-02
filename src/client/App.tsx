@@ -1,16 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { AppSettings, CandidateProfile, CvRecord, Opportunity, TechnoparkSeed } from '../shared/types.js';
+import type {
+  AppSettings,
+  CandidateProfile,
+  CvRecord,
+  Opportunity,
+  TechnoparkSeed,
+  UpskillReport,
+} from '../shared/types.js';
 import {
   addTechnopark,
+  analyzeUpskill,
   approveOpportunity,
+  bootstrapProfileFromCvs,
   confirmSubmitOpportunity,
   deleteCv,
+  generateInterviewPrep,
+  getLatestUpskillReport,
   getProfile,
   getSettings,
   listCvs,
   listOpportunities,
   listTechnoparks,
   openBrowser,
+  regenerateOpportunityCv,
   rejectOpportunity,
   resumeLogin,
   retryUnevaluated,
@@ -18,10 +30,12 @@ import {
   saveSettings,
   startJobsScan,
   startTeknokentScan,
+  submitManualApply,
   testSmtpConnection,
   updateOpportunityDraft,
   uploadCv,
   type JobsScanParams,
+  type ManualApplyInput,
   type OpportunityDraftInput,
   type SmtpTestResult,
   type TeknokentScanParams,
@@ -33,16 +47,19 @@ import { TopStatusBar } from './components/TopStatusBar.js';
 import { ApprovalQueueView } from './views/ApprovalQueueView.js';
 import { ScanLauncherView } from './views/ScanLauncherView.js';
 import { CvProfileView } from './views/CvProfileView.js';
+import { CareerCoachView } from './views/CareerCoachView.js';
 import { SettingsPromptsView } from './views/SettingsPromptsView.js';
 
 export function App() {
   const [view, setView] = useState<ViewId>('queue');
+  const [coachTargetId, setCoachTargetId] = useState<number | null>(null);
   const status = useLiveStatus();
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [cvs, setCvs] = useState<CvRecord[]>([]);
   const [profile, setProfile] = useState<CandidateProfile | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [technoparks, setTechnoparks] = useState<TechnoparkSeed[]>([]);
+  const [latestUpskill, setLatestUpskill] = useState<UpskillReport | null>(null);
 
   const refreshOpportunities = useCallback(async () => {
     try {
@@ -56,7 +73,7 @@ export function App() {
     try {
       setCvs(await listCvs());
     } catch {
-      // Same quiet handling as the initial opportunity load.
+      // Quiet initial load.
     }
   }, []);
 
@@ -64,7 +81,7 @@ export function App() {
     try {
       setTechnoparks(await listTechnoparks());
     } catch {
-      // Same quiet handling as the initial opportunity load.
+      // Quiet initial load.
     }
   }, []);
 
@@ -74,9 +91,9 @@ export function App() {
     void refreshTechnoparks();
     void getProfile().then(setProfile, () => undefined);
     void getSettings().then(setSettings, () => undefined);
+    void getLatestUpskillReport().then(setLatestUpskill, () => undefined);
   }, [refreshOpportunities, refreshCvs, refreshTechnoparks]);
 
-  // Live counters change whenever the queue moves; re-pull the list then.
   const pendingCount = status?.pendingApprovalCount;
   const formCount = status?.waitingFormReviewCount;
   useEffect(() => {
@@ -113,9 +130,28 @@ export function App() {
     [refreshOpportunities],
   );
 
+  const handleRegenerateCv = useCallback(async (id: number): Promise<void> => {
+    const updated = await regenerateOpportunityCv(id);
+    setOpportunities((prev) => prev.map((item) => (item.id === id ? updated : item)));
+  }, []);
+
+  const handleOpenCoach = useCallback((id: number): void => {
+    setCoachTargetId(id);
+    setView('coach');
+  }, []);
+
   const handleStartJobsScan = useCallback(async (params: JobsScanParams) => {
     return startJobsScan(params);
   }, []);
+
+  const handleManualApply = useCallback(
+    async (input: ManualApplyInput) => {
+      const created = await submitManualApply(input);
+      await refreshOpportunities();
+      return created;
+    },
+    [refreshOpportunities],
+  );
 
   const handleStartTeknokentScan = useCallback(async (params: TeknokentScanParams) => {
     return startTeknokentScan(params);
@@ -151,6 +187,24 @@ export function App() {
 
   const handleSaveProfile = useCallback(async (next: CandidateProfile): Promise<void> => {
     setProfile(await saveProfile(next));
+  }, []);
+
+  const handleBootstrapProfile = useCallback(async (): Promise<CandidateProfile> => {
+    const updated = await bootstrapProfileFromCvs();
+    setProfile(updated);
+    return updated;
+  }, []);
+
+  const handleGenerateInterviewPrep = useCallback(async (id: number): Promise<Opportunity> => {
+    const updated = await generateInterviewPrep(id);
+    setOpportunities((prev) => prev.map((item) => (item.id === id ? updated : item)));
+    return updated;
+  }, []);
+
+  const handleGenerateUpskill = useCallback(async (): Promise<UpskillReport> => {
+    const report = await analyzeUpskill();
+    setLatestUpskill(report);
+    return report;
   }, []);
 
   const handleSaveSettings = useCallback(async (patch: Partial<AppSettings>): Promise<AppSettings> => {
@@ -199,6 +253,8 @@ export function App() {
               onApprove={handleApprove}
               onConfirmSubmit={handleConfirmSubmit}
               onReject={handleReject}
+              onRegenerateCv={handleRegenerateCv}
+              onOpenCoach={handleOpenCoach}
             />
           )}
           {view === 'scan' && (
@@ -207,6 +263,7 @@ export function App() {
               onStartJobsScan={handleStartJobsScan}
               onStartTeknokentScan={handleStartTeknokentScan}
               onAddTechnopark={handleAddTechnopark}
+              onManualApply={handleManualApply}
             />
           )}
           {view === 'cvs' && (
@@ -216,6 +273,16 @@ export function App() {
               onUploadCv={handleUploadCv}
               onDeleteCv={handleDeleteCv}
               onSaveProfile={handleSaveProfile}
+              onBootstrapProfile={handleBootstrapProfile}
+            />
+          )}
+          {view === 'coach' && (
+            <CareerCoachView
+              opportunities={opportunities}
+              latestUpskill={latestUpskill}
+              initialOpportunityId={coachTargetId}
+              onGenerateInterviewPrep={handleGenerateInterviewPrep}
+              onGenerateUpskill={handleGenerateUpskill}
             />
           )}
           {view === 'settings' && (
