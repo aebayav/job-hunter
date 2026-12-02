@@ -18,7 +18,9 @@ import type { ApplyExecutionResult } from './adapterShared.js';
 export { decideEasyApplyStepAction } from './adapterShared.js';
 export type { ApplyExecutionResult } from './adapterShared.js';
 
-const LINKEDIN_SEARCH_URL = 'https://www.linkedin.com/jobs/search/';
+// Modern LinkedIn iş araması yüzeyi /jobs/search-results/ ("AI search") rotasıdır;
+// klasik /jobs/search/ URL'si artık tek ilanlık jobs-home deneyimine yönlenir.
+const LINKEDIN_SEARCH_URL = 'https://www.linkedin.com/jobs/search-results/';
 const LINKEDIN_JOB_CARD_SELECTOR = 'div.base-card, li.jobs-search-results__list-item, div.job-search-card';
 const LINKEDIN_MODAL_SELECTORS = 'div.jobs-easy-apply-modal, div[data-test-modal], div[role="dialog"]';
 const LINKEDIN_DETAIL_DESCRIPTION_SELECTOR =
@@ -75,19 +77,22 @@ async function readLinkedInCard(card: ElementHandle<Element>): Promise<LinkedInC
 async function detectLoggedOutResultsWall(page: Page): Promise<boolean> {
   try {
     if (!page.url().includes('/jobs/search-results/')) return false;
-        const evidence = await page
+    const evidence = await page
       .evaluate(() => {
         const jobAnchors = document.querySelectorAll('a[href*="/jobs/view/"]').length;
-        // Çıkış yapılmış üstbilgide /login köprüsü her durumda bulunur; metin
-        // filtresi yeni SPA'nın ikon-düğmeleri nedeniyle eşleşmeyebilir.
-        const loginHref = document.querySelector('a[href*="/login" i], a[href*="signup" i]');
-        return { jobAnchors, hasLoginHref: loginHref !== null };
+        return { jobAnchors };
       })
       .catch(() => null);
     if (!evidence) return false;
-    const walled = evidence.jobAnchors <= 1 && evidence.hasLoginHref;
+    // En kesin sinyal oturum çerezidir: li_at yoksa ziyaretçi anonimdir ve
+    // seyrek (0-1 çapalı) "search-results" sayfası, tam listenin oturum
+    // açmadan görünmediği anonim deneyimdir. currentJobId parametresi
+    // istemci tarafı yönlendirmeyle sonradan geldiği için güvenilir değildir.
+    const cookies = await page.context().cookies('https://www.linkedin.com').catch(() => []);
+    const hasSession = cookies.some((cookie) => cookie.name === 'li_at' && cookie.value.length > 0);
+    const walled = !hasSession && evidence.jobAnchors <= 1;
     console.warn(
-      `[linkedinAdapter] cikis-yapilmis duvar kontrol — jobCapa=${evidence.jobAnchors} girisKopegu=${evidence.hasLoginHref} sonuc=${walled}`,
+      `[linkedinAdapter] cikis-yapilmis duvar kontrol — jobCapa=${evidence.jobAnchors} oturumVar=${hasSession} sonuc=${walled}`,
     );
     return walled;
   } catch {
