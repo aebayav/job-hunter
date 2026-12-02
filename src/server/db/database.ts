@@ -460,6 +460,13 @@ export class AppDatabase {
     return rows.map(toTechnopark);
   }
 
+  /** Moves a built-in (non-custom) technopark from a retired directory URL to its new one. */
+  replaceBuiltInTechnoparkUrl(oldUrl: string, newUrl: string): void {
+    this.db
+      .prepare('UPDATE technoparks SET directory_url = ? WHERE directory_url = ? AND is_custom = 0')
+      .run(newUrl, oldUrl);
+  }
+
   addCustomTechnopark(input: { city: string; name: string; directoryUrl: string | null; isCustom?: boolean }): TechnoparkSeed {
     const isCustom = input.isCustom ?? true;
     const result = this.db

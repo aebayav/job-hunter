@@ -34,7 +34,7 @@ export const SEEDED_TECHNOPARKS: TechnoparkSeed[] = [
     id: 4,
     city: 'Ankara',
     name: 'Teknopark Ankara',
-    directoryUrl: 'https://www.teknoparkankara.com.tr/firma-rehberi',
+    directoryUrl: 'https://www.teknoparkankara.com.tr/firmalar',
     isCustom: false,
   },
   {
@@ -122,8 +122,15 @@ export const SEEDED_TECHNOPARKS: TechnoparkSeed[] = [
  * table is completely empty, so user-added custom technoparks are never
  * overwritten on later boots.
  */
+/** Built-in directory URLs that moved after they were seeded into existing databases. */
+const RETIRED_DIRECTORY_URLS: { oldUrl: string; newUrl: string }[] = [
+  // 2026-12-02: /firma-rehberi artık 404; firma listesi /firmalar sayfasında.
+  { oldUrl: 'https://www.teknoparkankara.com.tr/firma-rehberi', newUrl: 'https://www.teknoparkankara.com.tr/firmalar' },
+];
+
 export function seedTechnoparksIfEmpty(db: AppDatabase): void {
   if (db.listTechnoparks().length > 0) {
+    for (const { oldUrl, newUrl } of RETIRED_DIRECTORY_URLS) db.replaceBuiltInTechnoparkUrl(oldUrl, newUrl);
     return;
   }
   for (const technopark of SEEDED_TECHNOPARKS) {

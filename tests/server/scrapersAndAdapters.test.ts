@@ -71,4 +71,16 @@ describe('Technopark seeding & the custom badge', () => {
     expect(db.listTechnoparks()).toHaveLength(SEEDED_TECHNOPARKS.length + 1);
     expect(db.listTechnoparks().find((t) => t.name === 'Benim Parkım')!.isCustom).toBe(true);
   });
+
+  it('moves built-in rows off retired directory URLs on later boots, never touching custom rows', () => {
+    const retired = 'https://www.teknoparkankara.com.tr/firma-rehberi';
+    db.addCustomTechnopark({ city: 'Ankara', name: 'Teknopark Ankara', directoryUrl: retired, isCustom: false });
+    db.addCustomTechnopark({ city: 'Ankara', name: 'Kendi kaydım', directoryUrl: retired });
+
+    seedTechnoparksIfEmpty(db);
+
+    const rows = db.listTechnoparks('Ankara');
+    expect(rows.find((t) => t.name === 'Teknopark Ankara')!.directoryUrl).toBe('https://www.teknoparkankara.com.tr/firmalar');
+    expect(rows.find((t) => t.name === 'Kendi kaydım')!.directoryUrl).toBe(retired);
+  });
 });

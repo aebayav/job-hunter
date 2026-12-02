@@ -38,6 +38,7 @@ export interface CompanyEmailScraper {
     keywords: string[];
     maxCompanies?: number;
     onCompanyFound: (item: DiscoveredCompanyEmail) => Promise<void>;
+    onProgress?: (message: string) => void;
   }): Promise<void>;
 }
 
@@ -514,6 +515,7 @@ export class ScanOrchestrator {
                 db.updateScanRun(scanRunId, { discoveredCount });
               }
             },
+            onProgress: (message) => sseHub.publishStatus({ browserMessage: message }),
           });
         } catch (error) {
           const message = `${directory.name}: ${errorMessage(error)}`;
